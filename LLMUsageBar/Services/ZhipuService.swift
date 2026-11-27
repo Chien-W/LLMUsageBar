@@ -148,11 +148,20 @@ final class ZhipuService {
                         
                         // 1. 5小时额度 (unit: 3, number: 5)
                         if unit == 3 && num == 5 {
-                            let timeStr = resetDate != nil ? timeFormatter.string(from: resetDate!) : "稍后"
-                            let diff = max(0, resetDate?.timeIntervalSince(now) ?? 0)
-                            let hours = Int(diff) / 3600
-                            let mins = (Int(diff) % 3600) / 60
-                            let desc = "已使用 \(usedPct)% 5小时额度，将在 \(timeStr) 完全刷新（约 \(hours) 小时 \(mins) 分钟后）。"
+                            let timeStr: String
+                            let desc: String
+                            if let rDate = resetDate {
+                                timeStr = timeFormatter.string(from: rDate)
+                                let diff = max(0, rDate.timeIntervalSince(now))
+                                let hours = Int(diff) / 3600
+                                let mins = (Int(diff) % 3600) / 60
+                                desc = "已使用 \(usedPct)% 5小时额度，将在 \(timeStr) 完全刷新（约 \(hours) 小时 \(mins) 分钟后）。"
+                            } else {
+                                timeStr = ""
+                                desc = usedPct == 0
+                                    ? "当前 5 小时周期未使用，额度充足（100% 可用）。"
+                                    : "已使用 \(usedPct)% 5小时额度，刷新时间待统计。"
+                            }
                             
                             fiveHItem = ZhipuQuotaParsedItem(
                                 title: "剩余 5 小时限额",
@@ -165,11 +174,20 @@ final class ZhipuService {
                         }
                         // 2. 每周额度 (unit: 6, number: 1)
                         else if unit == 6 && num == 1 {
-                            let timeStr = resetDate != nil ? dateTimeFormatter.string(from: resetDate!) : "稍后"
-                            let diff = max(0, resetDate?.timeIntervalSince(now) ?? 0)
-                            let days = Int(diff) / 86400
-                            let hours = (Int(diff) % 86400) / 3600
-                            let desc = "已使用 \(usedPct)% 周额度，将在 \(timeStr) 完全刷新（约 \(days) 天 \(hours) 小时后）。"
+                            let timeStr: String
+                            let desc: String
+                            if let rDate = resetDate {
+                                timeStr = dateTimeFormatter.string(from: rDate)
+                                let diff = max(0, rDate.timeIntervalSince(now))
+                                let days = Int(diff) / 86400
+                                let hours = (Int(diff) % 86400) / 3600
+                                desc = "已使用 \(usedPct)% 周额度，将在 \(timeStr) 完全刷新（约 \(days) 天 \(hours) 小时后）。"
+                            } else {
+                                timeStr = ""
+                                desc = usedPct == 0
+                                    ? "当前周周期未使用，额度充足（100% 可用）。"
+                                    : "已使用 \(usedPct)% 周额度，刷新时间待统计。"
+                            }
                             
                             weeklyItem = ZhipuQuotaParsedItem(
                                 title: "剩余周额度",
@@ -182,11 +200,19 @@ final class ZhipuService {
                         }
                         // 3. MCP 每月额度 (TIME_LIMIT 或 unit: 5, number: 1)
                         else if lim.type == "TIME_LIMIT" || (unit == 5 && num == 1) {
-                            let timeStr = resetDate != nil ? dateTimeFormatter.string(from: resetDate!) : "稍后"
-                            let desc = "已使用 \(usedPct)% MCP 工具额度，将在 \(timeStr) 完全刷新。"
+                            let timeStr = resetDate != nil ? dateTimeFormatter.string(from: resetDate!) : ""
+                            let countPrefix: String
+                            if let cur = lim.currentValue, let total = lim.usage, total > 0 {
+                                countPrefix = "已使用 \(Int(round(cur)))/\(Int(round(total))) 次（\(usedPct)%）"
+                            } else {
+                                countPrefix = "已使用 \(usedPct)% MCP 工具额度"
+                            }
+                            let desc = timeStr.isEmpty
+                                ? "\(countPrefix)，每月搜索与网页读取工具用量。"
+                                : "\(countPrefix)，将在 \(timeStr) 完全刷新。"
                             
                             mcpItem = ZhipuQuotaParsedItem(
-                                title: "MCP 每月额度",
+                                title: "剩余每月额度",
                                 usedPct: usedPct,
                                 remainingPct: remainPct,
                                 resetDate: resetDate,

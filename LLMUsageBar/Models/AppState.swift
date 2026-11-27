@@ -27,6 +27,8 @@ final class AppState: ObservableObject {
     @Published var testResultMsg: String? = nil
     
     private var timerCancellable: AnyCancellable?
+    private var lastRefreshTime: Date? = nil
+    private var accountConnectionOverride: [UUID: (isConnected: Bool, message: String)] = [:]
     
     enum TabItem: String, CaseIterable {
         case overview = "监控概览"
@@ -128,13 +130,22 @@ final class AppState: ObservableObject {
     
     func setupRealtimeTimer() {
         timerCancellable?.cancel()
-        timerCancellable = Timer.publish(every: 15, on: .main, in: .common)
+        let interval = max(30, refreshInterval)
+        timerCancellable = Timer.publish(every: interval, on: .main, in: .common)
             .autoconnect()
             .sink { [weak self] _ in
                 Task { [weak self] in
                     await self?.fetchRealtimeQuota()
                 }
             }
+    }
+    
+    func refreshIfStale(minAge: TimeInterval = 10) async {
+        if isRefreshing { return }
+        if let last = lastRefreshTime, Date().timeIntervalSince(last) < minAge {
+            return
+        }
+        await refreshAll()
     }
     
     func refreshAll() async {
@@ -145,6 +156,7 @@ final class AppState: ObservableObject {
     
     func fetchRealtimeQuota() async {
         let now = Date()
+        self.lastRefreshTime = now
         
         // 1. 直连本地 Antigravity 语言服务器 RPC
         if let live = await LocalIDEService.shared.fetchQuota() {
@@ -248,6 +260,7 @@ final class AppState: ObservableObject {
         for acc in accounts {
             if acc.provider == .zhipu && !acc.apiKey.isEmpty {
                 let res = await ZhipuService.shared.fetchQuotaDetail(apiKey: acc.apiKey)
+                accountConnectionOverride[acc.id] = (res.isConnected, res.isConnected ? "API Key 在线" : "连接异常")
                 if let idx = accounts.firstIndex(where: { $0.id == acc.id }) {
                     var groups: [ModelGroupQuota] = []
                     
@@ -260,7 +273,10 @@ final class AppState: ObservableObject {
                             weeklyResetTarget: w.resetDate ?? now.addingTimeInterval(7 * 86400),
                             fiveHourResetTarget: f.resetDate ?? now.addingTimeInterval(5 * 3600),
                             weeklyDescription: w.description,
-                            fiveHourDescription: f.description
+                            fiveHourDescription: f.description,
+                            weeklyTitle: "剩余周额度",
+                            fiveHourTitle: "剩余 5 小时限额",
+                            hasFiveHourQuota: true
                         ))
                     } else if let w = res.weeklyQuota {
                         groups.append(ModelGroupQuota(
@@ -271,7 +287,10 @@ final class AppState: ObservableObject {
                             weeklyResetTarget: w.resetDate ?? now.addingTimeInterval(7 * 86400),
                             fiveHourResetTarget: now.addingTimeInterval(5 * 3600),
                             weeklyDescription: w.description,
-                            fiveHourDescription: "5小时限额充足"
+                            fiveHourDescription: "5小时限额充足",
+                            weeklyTitle: "剩余周额度",
+                            fiveHourTitle: "剩余 5 小时限额",
+                            hasFiveHourQuota: false
                         ))
                     }
                     
@@ -284,7 +303,10 @@ final class AppState: ObservableObject {
                             weeklyResetTarget: m.resetDate ?? now.addingTimeInterval(30 * 86400),
                             fiveHourResetTarget: m.resetDate ?? now.addingTimeInterval(30 * 86400),
                             weeklyDescription: m.description,
-                            fiveHourDescription: "每月搜索与网页读取工具用量"
+                            fiveHourDescription: "",
+                            weeklyTitle: "剩余每月额度",
+                            fiveHourTitle: nil,
+                            hasFiveHourQuota: false
                         ))
                     }
                     
@@ -297,6 +319,7 @@ final class AppState: ObservableObject {
                 if acc.apiKey.isEmpty {
                     // 本地 Codex CLI 直连
                     if let codexRes = await CodexService.shared.fetchQuota() {
+                        accountConnectionOverride[acc.id] = (true, "Codex 本地直连")
                         if let idx = accounts.firstIndex(where: { $0.id == acc.id }) {
                             if !codexRes.email.isEmpty {
                                 accounts[idx].email = codexRes.email
@@ -316,9 +339,12 @@ final class AppState: ObservableObject {
                             accounts[idx].modelGroups = groups
                             ConfigManager.shared.accounts = accounts
                         }
+                    } else {
+                        accountConnectionOverride[acc.id] = (false, "Codex 未连接")
                     }
                 } else {
                     let check = await CodexService.shared.checkOpenAIKey(apiKey: acc.apiKey)
+                    accountConnectionOverride[acc.id] = (check.isConnected, check.isConnected ? "API Key 在线" : "连接失败")
                     if let idx = accounts.firstIndex(where: { $0.id == acc.id }), !accounts[idx].modelGroups.isEmpty {
                         accounts[idx].modelGroups[0].weeklyDescription = check.message
                     }
@@ -413,6 +439,9 @@ final class AppState: ObservableObject {
                     isConn = false
                     msg = "等待 IDE 启动"
                 }
+            } else if let override = accountConnectionOverride[acc.id] {
+                isConn = override.isConnected
+                msg = override.message
             } else if isLocalCodex {
                 isConn = true
                 msg = "Codex 本地直连"

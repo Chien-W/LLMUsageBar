@@ -114,6 +114,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         // 激活应用并聚焦，确保输入框可以获得键盘焦点并响应快捷键
         NSApp.activate(ignoringOtherApps: true)
         startEventMonitor()
+        Task { @MainActor in
+            await AppState.shared.refreshIfStale(minAge: 10)
+        }
     }
     
     func closePopover() {

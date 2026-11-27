@@ -42,6 +42,7 @@ final class LocalIDEService {
     
     private(set) var cachedUserEmail: String?
     private(set) var cachedUserTier: String?
+    private var cachedScheme: String?
     private var cachedPort: Int?
     private var cachedCsrfToken: String?
     private lazy var session: URLSession = {
@@ -64,41 +65,47 @@ final class LocalIDEService {
     }()
     
     func parseISODate(_ str: String) -> Date? {
+        guard !str.isEmpty else { return nil }
         if let d = isoFormatter.date(from: str) { return d }
         if let d = isoFormatterNoFrac.date(from: str) { return d }
         return nil
     }
     
     func fetchQuota() async -> LiveQuotaResult? {
-        // 1. 优先使用缓存的端口和 CSRF Token（0ms 级直接网络请求，无需调系统进程）
-        if let port = cachedPort, let token = cachedCsrfToken {
-            if let result = await queryEndpoint(port: port, csrfToken: token) {
+        // 1. 优先使用缓存的协议、端口和 CSRF Token（0ms 级直接网络请求）
+        if let scheme = cachedScheme, let port = cachedPort, let token = cachedCsrfToken {
+            if let result = await queryEndpoint(scheme: scheme, port: port, csrfToken: token) {
                 return result
             }
             // 缓存失效，清空
+            self.cachedScheme = nil
             self.cachedPort = nil
             self.cachedCsrfToken = nil
         }
         
-        // 2. 发现本地语言服务（轻量级 grep，仅耗时 5ms）
-        guard let discovered = self.discoverLanguageServer() else {
+        // 2. 发现本地语言服务（优先读取 Antigravity 2.35+ daemon JSON 发现文件，兼容旧版进程参数扫描）
+        let servers = self.discoverLanguageServers()
+        guard !servers.isEmpty else {
             return nil
         }
         
-        // 3. 轮询已发现的监听端口
-        for port in discovered.ports {
-            if let result = await queryEndpoint(port: port, csrfToken: discovered.csrfToken) {
-                self.cachedPort = port
-                self.cachedCsrfToken = discovered.csrfToken
-                return result
+        // 3. 按优先级轮询已发现的监听端点
+        for server in servers {
+            for endpoint in server.endpoints {
+                if let result = await queryEndpoint(scheme: endpoint.scheme, port: endpoint.port, csrfToken: server.csrfToken) {
+                    self.cachedScheme = endpoint.scheme
+                    self.cachedPort = endpoint.port
+                    self.cachedCsrfToken = server.csrfToken
+                    return result
+                }
             }
         }
         
         return nil
     }
     
-    private func queryEndpoint(port: Int, csrfToken: String) async -> LiveQuotaResult? {
-        guard let url = URL(string: "https://127.0.0.1:\(port)/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary") else {
+    private func queryEndpoint(scheme: String, port: Int, csrfToken: String) async -> LiveQuotaResult? {
+        guard let url = URL(string: "\(scheme)://127.0.0.1:\(port)/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary") else {
             return nil
         }
         
@@ -167,7 +174,7 @@ final class LocalIDEService {
                 groups.append(LiveQuotaGroup(displayName: displayName, description: gDesc, buckets: buckets))
             }
             
-            let (uEmail, uTier) = await fetchUserInfo(port: port, csrfToken: csrfToken)
+            let (uEmail, uTier) = await fetchUserInfo(scheme: scheme, port: port, csrfToken: csrfToken)
             self.cachedUserEmail = uEmail
             self.cachedUserTier = uTier
             return LiveQuotaResult(groups: groups, port: port, csrfToken: csrfToken, userEmail: uEmail, userTier: uTier)
@@ -176,8 +183,8 @@ final class LocalIDEService {
         }
     }
     
-    private func fetchUserInfo(port: Int, csrfToken: String) async -> (String?, String?) {
-        guard let url = URL(string: "https://127.0.0.1:\(port)/exa.language_server_pb.LanguageServerService/GetUserStatus") else {
+    private func fetchUserInfo(scheme: String, port: Int, csrfToken: String) async -> (String?, String?) {
+        guard let url = URL(string: "\(scheme)://127.0.0.1:\(port)/exa.language_server_pb.LanguageServerService/GetUserStatus") else {
             return (nil, nil)
         }
         var req = URLRequest(url: url)
@@ -208,12 +215,6 @@ final class LocalIDEService {
         fallbackDesc: String,
         now: Date
     ) -> String {
-        guard let resetDate = resetDate else { return fallbackDesc }
-        let diff = max(0, resetDate.timeIntervalSince(now))
-        let days = Int(diff) / 86400
-        let hours = (Int(diff) % 86400) / 3600
-        let mins = (Int(diff) % 3600) / 60
-        
         let gNameLower = groupDisplayName.lowercased()
         let isArgon = gNameLower.contains("argon")
         let isClaudeGroup = gNameLower.contains("claude") || gNameLower.contains("gpt") || gNameLower.contains("3p")
@@ -222,19 +223,48 @@ final class LocalIDEService {
         let hitWeekly = fallbackDesc.lowercased().contains("hit your weekly limit")
         let hit5h = fallbackDesc.lowercased().contains("hit your 5-hour limit")
         
+        // 无 resetTime 时的兜底文案（例如 100% 未使用时官方不返回 resetTime 和 description）
+        guard let resetDate = resetDate else {
+            if isDisabled {
+                return fallbackDesc.isEmpty ? "当前限额暂不适用。" : fallbackDesc
+            }
+            if !fallbackDesc.isEmpty {
+                return fallbackDesc
+            }
+            if pct >= 100 {
+                if isArgon {
+                    return "Argon 周额度满额（100% 可用），开始使用后将开启刷新周期。"
+                }
+                return isWeekly
+                    ? "周额度满额（100% 可用），开始使用后将开启刷新周期。"
+                    : "5 小时限额满额（100% 可用），开始使用后将开启刷新周期。"
+            }
+            if pct <= 0 {
+                return isWeekly ? "您已用尽周额度，正在等待周期刷新。" : "您已达到 5 小时限额，正在等待周期刷新。"
+            }
+            return isWeekly ? "已使用部分周额度，剩余 \(pct)%。" : "已使用部分 5 小时额度，剩余 \(pct)%。"
+        }
+        
+        let diff = max(0, resetDate.timeIntervalSince(now))
+        let days = Int(diff) / 86400
+        let hours = (Int(diff) % 86400) / 3600
+        let mins = (Int(diff) % 3600) / 60
+        
         if isDisabled {
             // 当该限额被禁用（例如周额度用尽时，官方返回 disabled: true，表示5小时限额当前不适用）
             if hitWeekly {
                 let timeStr = days > 0 ? "\(days) 天, \(hours) 小时" : "\(hours) 小时"
                 return "You have hit your weekly limit, the 5-hour limit does not currently apply. Your weekly limit will fully refresh in \(timeStr)."
             }
-            return fallbackDesc
+            return fallbackDesc.isEmpty ? "当前限额暂不适用。" : fallbackDesc
         }
         
         if isArgon {
             let timeStr = days > 0 ? "\(days) 天 \(hours) 小时" : "\(hours) 小时"
             if hitWeekly || pct <= 0 {
                 return "您已用尽 Argon 周额度，将在 \(timeStr) 后完全刷新。支持的付费方案可使用 AI 积分。"
+            } else if pct >= 100 {
+                return "Argon 周额度满额（100% 可用），当前周期将在 \(timeStr) 后重置。"
             } else {
                 return "您已使用部分 Argon 周额度，将在 \(timeStr) 后完全刷新。"
             }
@@ -247,6 +277,9 @@ final class LocalIDEService {
                     return "You have hit your weekly limit, it \(timeStr). If on a supported paid plan you can use AI credits in the interim or upgrade to a higher tier.后刷新"
                 } else if hit5h {
                     return "You have hit your 5-hour limit, so the weekly limit does not currently apply. Your 5-hour limit will refresh in \(hours) 小时, \(mins) 分钟."
+                } else if pct >= 100 {
+                    let timeStr = days > 0 ? "\(days) 天 \(hours) 小时" : "\(hours) 小时 \(mins) 分钟"
+                    return "周额度满额（100% 可用），当前周期将在 \(timeStr) 后重置。"
                 } else {
                     let timeStr = days > 0 ? "\(days) 天 \(hours) 小时" : "\(hours) 小时 \(mins) 分钟"
                     return "您已使用部分周额度，将在 \(timeStr) 后完全刷新。"
@@ -255,6 +288,8 @@ final class LocalIDEService {
                 // Claude 5-hour
                 if hit5h || pct <= 0 {
                     return "You have hit your 5-hour limit, it will refresh in \(hours) 小时, \(mins) 分钟. If on a supported paid plan, you can use AI credits in the interim."
+                } else if pct >= 100 {
+                    return "5 小时限额满额（100% 可用），当前周期将在 \(hours) 小时 \(mins) 分钟后重置。"
                 } else {
                     return "您已使用部分 5 小时额度，将在 \(hours) 小时 \(mins) 分钟后完全刷新。"
                 }
@@ -265,6 +300,9 @@ final class LocalIDEService {
                 if pct <= 0 {
                     let timeStr = days > 0 ? "\(days) 天 \(hours) 小时" : "\(hours) 小时"
                     return "您已用尽周额度，将在 \(timeStr) 后完全刷新。"
+                } else if pct >= 100 {
+                    let timeStr = days > 0 ? "\(days) 天 \(hours) 小时" : "\(hours) 小时 \(mins) 分钟"
+                    return "周额度满额（100% 可用），当前周期将在 \(timeStr) 后重置。"
                 } else {
                     let timeStr = days > 0 ? "\(days) 天 \(hours) 小时" : "\(hours) 小时 \(mins) 分钟"
                     return "您已使用部分周额度，将在 \(timeStr) 后完全刷新。"
@@ -272,6 +310,8 @@ final class LocalIDEService {
             } else {
                 if pct <= 0 {
                     return "您已达到 5 小时限额，将在 \(hours) 小时 \(mins) 分钟后完全刷新。"
+                } else if pct >= 100 {
+                    return "5 小时限额满额（100% 可用），当前周期将在 \(hours) 小时 \(mins) 分钟后重置。"
                 } else {
                     return "您已使用部分 5 小时额度，将在 \(hours) 小时 \(mins) 分钟后完全刷新。"
                 }
@@ -279,14 +319,82 @@ final class LocalIDEService {
         }
     }
     
+    private struct ServerEndpoint {
+        let scheme: String
+        let port: Int
+    }
+    
     private struct DiscoveredServer {
         let pid: Int
         let csrfToken: String
-        let ports: [Int]
+        let endpoints: [ServerEndpoint]
     }
     
-    // 安全、非阻塞、无死锁的进程发现
-    private func discoverLanguageServer() -> DiscoveredServer? {
+    private func isProcessAlive(_ pid: Int) -> Bool {
+        guard pid > 0 else { return false }
+        if kill(pid_t(pid), 0) == 0 {
+            return true
+        }
+        return errno == EPERM
+    }
+    
+    /// 综合发现本地 Antigravity 语言服务：
+    /// 1) 优先读取 ~/.gemini/antigravity/daemon/*.json（Antigravity 2.35+ 官方发现文件）
+    /// 2) 兼容回退到进程命令行 --csrf_token 扫描（Antigravity 2.32 及旧版）
+    private func discoverLanguageServers() -> [DiscoveredServer] {
+        var results: [DiscoveredServer] = []
+        
+        // 1. 读取 ~/.gemini/antigravity/daemon/*.json
+        let daemonDir = URL(fileURLWithPath: "\(NSHomeDirectory())/.gemini/antigravity/daemon", isDirectory: true)
+        if let files = try? FileManager.default.contentsOfDirectory(
+            at: daemonDir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            let jsonFiles = files
+                .filter { $0.pathExtension.lowercased() == "json" }
+                .sorted { a, b in
+                    let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                    let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                    return da > db
+                }
+            
+            for file in jsonFiles {
+                guard let data = try? Data(contentsOf: file),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let token = obj["csrfToken"] as? String, !token.isEmpty else {
+                    continue
+                }
+                let pid = (obj["pid"] as? NSNumber)?.intValue ?? 0
+                guard isProcessAlive(pid) else { continue }
+                
+                var endpoints: [ServerEndpoint] = []
+                if let httpsPort = (obj["httpsPort"] as? NSNumber)?.intValue, httpsPort > 0 {
+                    endpoints.append(ServerEndpoint(scheme: "https", port: httpsPort))
+                }
+                if let httpPort = (obj["httpPort"] as? NSNumber)?.intValue, httpPort > 0 {
+                    endpoints.append(ServerEndpoint(scheme: "http", port: httpPort))
+                }
+                if endpoints.isEmpty {
+                    let ports = findPorts(for: pid)
+                    endpoints = ports.map { ServerEndpoint(scheme: "https", port: $0) }
+                }
+                if !endpoints.isEmpty {
+                    results.append(DiscoveredServer(pid: pid, csrfToken: token, endpoints: endpoints))
+                }
+            }
+        }
+        
+        // 2. 回退：扫描旧版进程参数中的 --csrf_token
+        if results.isEmpty, let legacy = discoverFromProcessArgs() {
+            results.append(legacy)
+        }
+        
+        return results
+    }
+    
+    // 安全、非阻塞、无死锁的旧版进程发现（兼容 Antigravity <= 2.32）
+    private func discoverFromProcessArgs() -> DiscoveredServer? {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/sh")
         proc.arguments = ["-c", "ps -axo pid,command | grep language_server | grep -v grep"]
@@ -314,10 +422,12 @@ final class LocalIDEService {
                     guard let token = tokenParts.first, !token.isEmpty else { continue }
                     
                     let ports = findPorts(for: pid)
-                    if !ports.isEmpty {
-                        return DiscoveredServer(pid: pid, csrfToken: token, ports: ports)
-                    }
-                    return DiscoveredServer(pid: pid, csrfToken: token, ports: [52589, 52590, 52591])
+                    let finalPorts = ports.isEmpty ? [52589, 52590, 52591] : ports
+                    return DiscoveredServer(
+                        pid: pid,
+                        csrfToken: token,
+                        endpoints: finalPorts.map { ServerEndpoint(scheme: "https", port: $0) }
+                    )
                 }
             }
         } catch {

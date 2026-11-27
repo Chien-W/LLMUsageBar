@@ -157,11 +157,15 @@ final class CodexService: @unchecked Sendable {
                 var rateLimitsResult: [String: Any]? = nil
                 var accountResult: [String: Any]? = nil
                 var usageResult: [String: Any]? = nil
+                var coreReadyTime: Date? = nil
                 
-                while Date().timeIntervalSince(start) < 4.0 {
+                while Date().timeIntervalSince(start) < 4.5 {
                     let chunk = handle.availableData
                     if chunk.isEmpty {
                         Thread.sleep(forTimeInterval: 0.05)
+                        if let readyAt = coreReadyTime, Date().timeIntervalSince(readyAt) > 0.6 {
+                            break
+                        }
                         continue
                     }
                     buffer.append(chunk)
@@ -186,7 +190,14 @@ final class CodexService: @unchecked Sendable {
                     }
                     
                     if rateLimitsResult != nil && accountResult != nil {
-                        break
+                        if usageResult != nil {
+                            break
+                        }
+                        if coreReadyTime == nil {
+                            coreReadyTime = Date()
+                        } else if Date().timeIntervalSince(coreReadyTime!) > 0.6 {
+                            break
+                        }
                     }
                 }
                 
@@ -219,17 +230,17 @@ final class CodexService: @unchecked Sendable {
                 if let rl = rateLimitsResult {
                     ordinaryAllowed = (rl["ordinaryUsageAllowed"] as? Bool) ?? true
                     if let resetObj = rl["rateLimitResetCredits"] as? [String: Any],
-                       let count = resetObj["availableCount"] as? Int {
+                       let count = (resetObj["availableCount"] as? NSNumber)?.intValue {
                         availableResetCredits = count
                     }
                     if let rates = rl["rateLimits"] as? [String: Any] {
                         let limitReachedType = rates["rateLimitReachedType"] as? String
                         if let p = rates["primary"] as? [String: Any] {
-                            primaryUsed = (p["usedPercent"] as? Int) ?? 0
+                            primaryUsed = (p["usedPercent"] as? NSNumber)?.intValue ?? 0
                             primaryRemaining = max(0, min(100, 100 - primaryUsed))
-                            primaryDurationMins = p["windowDurationMins"] as? Int
-                            if let resetsAt = p["resetsAt"] as? Int64 {
-                                primaryResetDate = Date(timeIntervalSince1970: TimeInterval(resetsAt))
+                            primaryDurationMins = (p["windowDurationMins"] as? NSNumber)?.intValue
+                            if let resetsAt = (p["resetsAt"] as? NSNumber)?.doubleValue {
+                                primaryResetDate = Date(timeIntervalSince1970: resetsAt)
                             }
                         }
                         // 如果后端标记达到限额或禁止普通调用，剩余额度即为 0%
@@ -237,12 +248,12 @@ final class CodexService: @unchecked Sendable {
                             primaryRemaining = 0
                         }
                         if let s = rates["secondary"] as? [String: Any] {
-                            let sUsed = (s["usedPercent"] as? Int) ?? 0
+                            let sUsed = (s["usedPercent"] as? NSNumber)?.intValue ?? 0
                             secUsed = sUsed
                             secRemaining = max(0, min(100, 100 - sUsed))
-                            secDurationMins = s["windowDurationMins"] as? Int
-                            if let sResetsAt = s["resetsAt"] as? Int64 {
-                                secResetDate = Date(timeIntervalSince1970: TimeInterval(sResetsAt))
+                            secDurationMins = (s["windowDurationMins"] as? NSNumber)?.intValue
+                            if let sResetsAt = (s["resetsAt"] as? NSNumber)?.doubleValue {
+                                secResetDate = Date(timeIntervalSince1970: sResetsAt)
                             }
                         }
                     }
@@ -251,8 +262,8 @@ final class CodexService: @unchecked Sendable {
                 var lifetimeTokens: Int? = nil
                 var streakDays: Int? = nil
                 if let u = usageResult, let sum = u["summary"] as? [String: Any] {
-                    lifetimeTokens = sum["lifetimeTokens"] as? Int
-                    streakDays = sum["currentStreakDays"] as? Int
+                    lifetimeTokens = (sum["lifetimeTokens"] as? NSNumber)?.intValue
+                    streakDays = (sum["currentStreakDays"] as? NSNumber)?.intValue
                 }
                 
                 let result = CodexQuotaResult(
@@ -314,22 +325,27 @@ final class CodexService: @unchecked Sendable {
             fiveHourDesc = "已使用 \(sUsed)% 短期限额，将在 \(sHours) 小时 \(sMins) 分钟后完全刷新。"
         } else {
             // Free / Pro Lite / 单周限额：展示 Token 统计与当前可用状态
-            var tokenPart = ""
+            var parts: [String] = []
+            if !res.ordinaryUsageAllowed || res.primaryRemainingPct <= 0 {
+                parts.append("当前调用已达限额暂停")
+            } else {
+                parts.append("调用权限正常")
+            }
             if let tokens = res.lifetimeTokens {
                 let formatted = NumberFormatter.localizedString(from: NSNumber(value: tokens), number: .decimal)
-                tokenPart = "累计消耗 \(formatted) Tokens"
+                parts.append("累计消耗 \(formatted) Tokens")
             }
-            
             if !res.ordinaryUsageAllowed || res.primaryRemainingPct <= 0 {
-                if res.availableResetCredits > 0 {
-                    fiveHourDesc = "当前调用已达限额暂停 · \(tokenPart) · 支持在终端执行快速重置"
-                } else {
-                    fiveHourDesc = "当前调用已达限额暂停 · \(tokenPart) · 正在等待周期刷新"
-                }
+                parts.append(res.availableResetCredits > 0 ? "支持在终端执行快速重置" : "正在等待周期刷新")
+            } else if res.availableResetCredits > 0 {
+                parts.append("含 \(res.availableResetCredits) 次免费重置机会")
             } else {
-                fiveHourDesc = "调用权限正常 · \(tokenPart) · 暂无短周期并发限制"
+                parts.append("暂无短周期并发限制")
             }
+            fiveHourDesc = parts.joined(separator: " · ")
         }
+        
+        let weeklyTitle = (res.primaryDurationMins == 10080) ? "剩余周额度" : "剩余周期限额"
         
         return [
             ModelGroupQuota(
@@ -343,8 +359,9 @@ final class CodexService: @unchecked Sendable {
                 fiveHourResetTarget: fiveHourTarget,
                 weeklyDescription: weeklyDesc,
                 fiveHourDescription: fiveHourDesc,
-                weeklyTitle: "剩余周期限额",
-                fiveHourTitle: fiveHourDisabled ? "调用权限与用量" : "剩余短期限额"
+                weeklyTitle: weeklyTitle,
+                fiveHourTitle: fiveHourDisabled ? "调用权限与用量" : "剩余短期限额",
+                hasFiveHourQuota: true
             )
         ]
     }
