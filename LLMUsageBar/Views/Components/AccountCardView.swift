@@ -3,6 +3,8 @@ import SwiftUI
 struct AccountCardView: View {
     let account: Account
     let status: AccountRuntimeStatus?
+    var isDragging: Bool = false
+    var showDragHandle: Bool = true
     let onRefresh: () -> Void
     
     @Environment(\.colorScheme) var colorScheme
@@ -56,15 +58,31 @@ struct AccountCardView: View {
                 .fill(cardBackground)
                 .overlay(
                     RoundedRectangle(cornerRadius: 12)
-                        .stroke(borderColor, lineWidth: 1)
+                        .stroke(isDragging ? Color.accentColor.opacity(0.65) : borderColor, lineWidth: isDragging ? 1.5 : 1)
                 )
-                .shadow(color: Color.black.opacity(isDark ? 0.25 : 0.05), radius: 4, x: 0, y: 1)
+                .shadow(
+                    color: Color.black.opacity(isDragging ? (isDark ? 0.45 : 0.16) : (isDark ? 0.25 : 0.05)),
+                    radius: isDragging ? 10 : 4,
+                    x: 0,
+                    y: isDragging ? 4 : 1
+                )
         )
+        .scaleEffect(isDragging ? 1.015 : 1.0)
+        .animation(.easeOut(duration: 0.15), value: isDragging)
     }
     
     // 账号信息头部
     private var accountHeader: some View {
         HStack(alignment: .center, spacing: 8) {
+            if showDragHandle {
+                Image(systemName: "line.3.horizontal")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(Color(NSColor.secondaryLabelColor).opacity(isDragging ? 0.95 : 0.48))
+                    .frame(width: 14, height: 18)
+                    .contentShape(Rectangle())
+                    .help("按住卡片或此处上下拖拽调整顺序")
+            }
+            
             Image(systemName: account.provider.iconName)
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundColor(.accentColor)

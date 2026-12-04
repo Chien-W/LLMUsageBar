@@ -656,6 +656,17 @@ final class AppState: ObservableObject {
         recalculateRealtimeCountdowns(at: Date())
     }
     
+    func moveAccount(fromIndex: Int, toIndex: Int) {
+        guard fromIndex != toIndex,
+              fromIndex >= 0, fromIndex < accounts.count,
+              toIndex >= 0, toIndex < accounts.count else {
+            return
+        }
+        let item = accounts.remove(at: fromIndex)
+        accounts.insert(item, at: toIndex)
+        ConfigManager.shared.accounts = accounts
+    }
+    
     func testNewAccountConnection() async {
         isTestingConnection = true
         testResultMsg = nil
