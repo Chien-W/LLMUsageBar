@@ -13,6 +13,7 @@ final class ConfigManager {
         case iconOnly = "仅图标"
         case accountCount = "账号数量"
         case connectionDot = "在线状态"
+        case liveSpeed = "实时速率"
         
         var id: String { rawValue }
     }

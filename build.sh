@@ -32,6 +32,7 @@ swiftc \
     -framework AppKit \
     -framework Foundation \
     -framework Combine \
+    -lsqlite3 \
     $SWIFT_FILES \
     -o "$MACOS_DIR/$APP_NAME"
 

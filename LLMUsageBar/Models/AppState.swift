@@ -11,6 +11,7 @@ final class AppState: ObservableObject {
     @Published var selectedTab: TabItem = .overview
     @Published var ideConnectionStatusText: String = "正在连接本地 IDE 语言服务..."
     @Published var isIdeConnected: Bool = false
+    @Published var t3Telemetry: T3TelemetrySnapshot? = nil
     
     // 全局设置
     @Published var refreshInterval: TimeInterval = 15
@@ -27,17 +28,20 @@ final class AppState: ObservableObject {
     @Published var testResultMsg: String? = nil
     
     private var timerCancellable: AnyCancellable?
+    private var liveTelemetryTimer: AnyCancellable?
     private var lastRefreshTime: Date? = nil
     private var accountConnectionOverride: [UUID: (isConnected: Bool, message: String)] = [:]
     
     enum TabItem: String, CaseIterable {
         case overview = "监控概览"
+        case telemetry = "实时速率"
         case accounts = "账号管理"
         case settings = "系统设置"
         
         var iconName: String {
             switch self {
             case .overview: return "gauge.with.needle.fill"
+            case .telemetry: return "waveform.path.ecg"
             case .accounts: return "person.2.fill"
             case .settings: return "gearshape.fill"
             }
@@ -140,7 +144,35 @@ final class AppState: ObservableObject {
             }
     }
     
+    func refreshT3Telemetry() {
+        Task.detached(priority: .userInitiated) {
+            let snap = T3TelemetryService.shared.fetchTelemetry()
+            await MainActor.run {
+                self.t3Telemetry = snap
+                if ConfigManager.shared.statusDisplayMode == .liveSpeed {
+                    AppDelegate.shared?.updateStatusItemTitle()
+                }
+            }
+        }
+    }
+    
+    func startLiveTelemetryPolling() {
+        refreshT3Telemetry()
+        liveTelemetryTimer?.cancel()
+        liveTelemetryTimer = Timer.publish(every: 2.0, on: .main, in: .common)
+            .autoconnect()
+            .sink { [weak self] _ in
+                self?.refreshT3Telemetry()
+            }
+    }
+    
+    func stopLiveTelemetryPolling() {
+        liveTelemetryTimer?.cancel()
+        liveTelemetryTimer = nil
+    }
+    
     func refreshIfStale(minAge: TimeInterval = 10) async {
+        refreshT3Telemetry()
         if isRefreshing { return }
         if let last = lastRefreshTime, Date().timeIntervalSince(last) < minAge {
             return
@@ -150,6 +182,7 @@ final class AppState: ObservableObject {
     
     func refreshAll() async {
         isRefreshing = true
+        refreshT3Telemetry()
         await fetchRealtimeQuota()
         isRefreshing = false
     }

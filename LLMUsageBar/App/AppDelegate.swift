@@ -115,6 +115,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         NSApp.activate(ignoringOtherApps: true)
         startEventMonitor()
         Task { @MainActor in
+            AppState.shared.startLiveTelemetryPolling()
             await AppState.shared.refreshIfStale(minAge: 10)
         }
     }
@@ -124,6 +125,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         stopEventMonitor()
         lastCloseTimestamp = ProcessInfo.processInfo.systemUptime
         pop.performClose(nil)
+        Task { @MainActor in
+            AppState.shared.stopLiveTelemetryPolling()
+        }
     }
     
     private func startEventMonitor() {
@@ -148,6 +152,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func popoverDidClose(_ notification: Notification) {
         stopEventMonitor()
         lastCloseTimestamp = ProcessInfo.processInfo.systemUptime
+        Task { @MainActor in
+            AppState.shared.stopLiveTelemetryPolling()
+        }
     }
     
     private func showContextMenu() {
@@ -217,6 +224,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             case .connectionDot:
                 let anyConnected = state.statuses.values.contains { $0.isConnected }
                 button.title = anyConnected ? " ●" : " ○"
+            case .liveSpeed:
+                if let turn = state.t3Telemetry?.primaryDisplayTurn {
+                    let outRate = T3TelemetryService.formatRate(turn.effectiveOutputTokPerSec)
+                    let prefix = turn.isRunning ? " ↓" : " "
+                    button.title = "\(prefix)\(outRate)/s"
+                } else {
+                    button.title = ""
+                }
             }
         }
     }

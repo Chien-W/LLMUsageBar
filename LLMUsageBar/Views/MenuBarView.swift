@@ -23,6 +23,8 @@ struct MenuBarView: View {
                     switch state.selectedTab {
                     case .overview:
                         OverviewView()
+                    case .telemetry:
+                        TelemetryView()
                     case .accounts:
                         AccountsManageView()
                     case .settings:
@@ -73,14 +75,15 @@ struct MenuBarView: View {
                     Button(action: {
                         state.selectedTab = tab
                     }) {
-                        HStack(spacing: 4) {
+                        HStack(spacing: 3) {
                             Image(systemName: tab.iconName)
                                 .font(.system(size: 10))
                             Text(tab.rawValue)
-                                .font(.system(size: 11, weight: state.selectedTab == tab ? .semibold : .regular))
+                                .font(.system(size: 10.5, weight: state.selectedTab == tab ? .semibold : .regular))
+                                .lineLimit(1)
                         }
                         .padding(.vertical, 4.5)
-                        .padding(.horizontal, 6)
+                        .padding(.horizontal, 4)
                         .frame(maxWidth: .infinity)
                         .background(
                             state.selectedTab == tab

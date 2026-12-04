@@ -23,6 +23,11 @@ struct OverviewView: View {
     
     var body: some View {
         VStack(spacing: 12) {
+            // T3 Code 实时上下行 token/s 摘要卡片（置于顶部，打开即见当前速率）
+            T3TelemetryBannerCard(snapshot: state.t3Telemetry) {
+                state.selectedTab = .telemetry
+            }
+            
             // 循环呈现各个独立账号卡片（支持按住拖拽上下调整顺序并持久化）
             ForEach(state.accounts) { acc in
                 let isDragging = dragState.draggingId == acc.id
