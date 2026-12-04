@@ -7,13 +7,14 @@ final class ConfigManager {
     
     private let kAccounts = "kLLM_Accounts_V3"
     private let kRefreshInterval = "kLLM_RefreshInterval"
-    private let kStatusDisplayMode = "kLLM_StatusDisplayMode"
+    private let kStatusDisplayMode = "kLLM_StatusDisplayMode_V2"
     
     enum StatusDisplayMode: String, CaseIterable, Identifiable {
+        case dualTelemetry = "双行速率 (Token+网络)"
         case iconOnly = "仅图标"
         case accountCount = "账号数量"
         case connectionDot = "在线状态"
-        case liveSpeed = "实时速率"
+        case liveSpeed = "仅Token速率"
         
         var id: String { rawValue }
     }
@@ -45,7 +46,7 @@ final class ConfigManager {
         get {
             guard let raw = defaults.string(forKey: kStatusDisplayMode),
                   let mode = StatusDisplayMode(rawValue: raw) else {
-                return .iconOnly
+                return .dualTelemetry
             }
             return mode
         }

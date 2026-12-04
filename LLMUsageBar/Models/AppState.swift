@@ -12,10 +12,13 @@ final class AppState: ObservableObject {
     @Published var ideConnectionStatusText: String = "正在连接本地 IDE 语言服务..."
     @Published var isIdeConnected: Bool = false
     @Published var t3Telemetry: T3TelemetrySnapshot? = nil
+    @Published var networkStats: NetworkSpeedStats = .zero
+    @Published var isPinned: Bool = false
+    @Published var isPopoverVisible: Bool = false
     
     // 全局设置
     @Published var refreshInterval: TimeInterval = 15
-    @Published var statusDisplayMode: ConfigManager.StatusDisplayMode = .iconOnly
+    @Published var statusDisplayMode: ConfigManager.StatusDisplayMode = .dualTelemetry
     
     // 添加账号视图状态
     @Published var isAddingAccount = false
@@ -126,6 +129,7 @@ final class AppState: ObservableObject {
         recalculateRealtimeCountdowns(at: now)
         
         setupRealtimeTimer()
+        syncTelemetryTimerState()
         
         Task {
             await self.refreshAll()
@@ -144,12 +148,26 @@ final class AppState: ObservableObject {
             }
     }
     
+    private var shouldRunContinuousTelemetry: Bool {
+        statusDisplayMode == .dualTelemetry || statusDisplayMode == .liveSpeed
+    }
+    
+    func syncTelemetryTimerState() {
+        if isPopoverVisible || shouldRunContinuousTelemetry {
+            startLiveTelemetryPolling()
+        } else {
+            stopLiveTelemetryPolling()
+        }
+    }
+    
     func refreshT3Telemetry() {
         Task.detached(priority: .userInitiated) {
             let snap = T3TelemetryService.shared.fetchTelemetry()
+            let net = NetworkMonitorService.shared.sample()
             await MainActor.run {
                 self.t3Telemetry = snap
-                if ConfigManager.shared.statusDisplayMode == .liveSpeed {
+                self.networkStats = net
+                if self.statusDisplayMode == .dualTelemetry || self.statusDisplayMode == .liveSpeed {
                     AppDelegate.shared?.updateStatusItemTitle()
                 }
             }
@@ -158,7 +176,7 @@ final class AppState: ObservableObject {
     
     func startLiveTelemetryPolling() {
         refreshT3Telemetry()
-        liveTelemetryTimer?.cancel()
+        if liveTelemetryTimer != nil { return }
         liveTelemetryTimer = Timer.publish(every: 2.0, on: .main, in: .common)
             .autoconnect()
             .sink { [weak self] _ in
@@ -167,6 +185,7 @@ final class AppState: ObservableObject {
     }
     
     func stopLiveTelemetryPolling() {
+        if shouldRunContinuousTelemetry || isPopoverVisible { return }
         liveTelemetryTimer?.cancel()
         liveTelemetryTimer = nil
     }
@@ -755,6 +774,7 @@ final class AppState: ObservableObject {
         ConfigManager.shared.refreshInterval = refreshInterval
         ConfigManager.shared.statusDisplayMode = statusDisplayMode
         setupRealtimeTimer()
+        syncTelemetryTimerState()
         AppDelegate.shared?.updateStatusItemTitle()
     }
 }

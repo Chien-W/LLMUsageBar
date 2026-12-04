@@ -46,6 +46,7 @@ private struct T3AntigravityProfile {
     let displayName: String
     let profilePath: String
     let cachedEmail: String?
+    let customEnv: [String: String]
 }
 
 final class LocalIDEService: @unchecked Sendable {
@@ -62,6 +63,13 @@ final class LocalIDEService: @unchecked Sendable {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 3
         config.timeoutIntervalForResource = 3
+        return URLSession(configuration: config, delegate: InsecureSessionDelegate(), delegateQueue: nil)
+    }()
+    
+    private lazy var probeSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 10
+        config.timeoutIntervalForResource = 10
         return URLSession(configuration: config, delegate: InsecureSessionDelegate(), delegateQueue: nil)
     }()
     
@@ -168,8 +176,7 @@ final class LocalIDEService: @unchecked Sendable {
                     group.addTask {
                         return await self.probeT3ACPQuota(
                             executablePath: agyExecutable,
-                            profilePath: prof.profilePath,
-                            displayName: prof.displayName
+                            profile: prof
                         )
                     }
                 }
@@ -273,7 +280,7 @@ final class LocalIDEService: @unchecked Sendable {
         return nil
     }
     
-    private func queryEndpoint(scheme: String, port: Int, csrfToken: String) async -> LiveQuotaResult? {
+    private func queryEndpoint(scheme: String, port: Int, csrfToken: String, useProbeSession: Bool = false) async -> LiveQuotaResult? {
         guard let url = URL(string: "\(scheme)://127.0.0.1:\(port)/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary") else {
             return nil
         }
@@ -285,9 +292,10 @@ final class LocalIDEService: @unchecked Sendable {
             req.setValue(csrfToken, forHTTPHeaderField: "x-codeium-csrf-token")
         }
         req.httpBody = "{}".data(using: .utf8)
+        let activeSession = useProbeSession ? probeSession : session
         
         do {
-            let (data, response) = try await session.data(for: req)
+            let (data, response) = try await activeSession.data(for: req)
             guard let httpResp = response as? HTTPURLResponse, httpResp.statusCode == 200 else {
                 return nil
             }
@@ -728,13 +736,22 @@ final class LocalIDEService: @unchecked Sendable {
                 }
                 let displayName = (cfg["displayName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let effectiveName = (displayName?.isEmpty == false) ? displayName! : instanceId
+                var customEnv: [String: String] = [:]
+                if let envArr = cfg["environment"] as? [[String: Any]] {
+                    for entry in envArr {
+                        if let k = entry["name"] as? String, let v = entry["value"] as? String, !k.isEmpty {
+                            customEnv[k] = v
+                        }
+                    }
+                }
                 let norm = canonicalPath(profilePath)
                 seenPaths.insert(norm)
                 profiles.append(T3AntigravityProfile(
                     instanceId: instanceId,
                     displayName: effectiveName,
                     profilePath: norm,
-                    cachedEmail: loadCachedEmail(forProfilePath: norm)
+                    cachedEmail: loadCachedEmail(forProfilePath: norm),
+                    customEnv: customEnv
                 ))
             }
         }
@@ -753,7 +770,8 @@ final class LocalIDEService: @unchecked Sendable {
                     instanceId: dir,
                     displayName: "T3 Antigravity",
                     profilePath: full,
-                    cachedEmail: loadCachedEmail(forProfilePath: full)
+                    cachedEmail: loadCachedEmail(forProfilePath: full),
+                    customEnv: [:]
                 ))
             }
         }
@@ -832,7 +850,15 @@ final class LocalIDEService: @unchecked Sendable {
     }
     
     /// 为空闲中的 T3 Code Antigravity 配置（如 agy副号 / agy主号）拉起一次性轻量 ACP 探针，读取完配额后立即清理进程
-    private func probeT3ACPQuota(executablePath: String, profilePath: String, displayName: String) async -> LiveQuotaResult? {
+    private func probeT3ACPQuota(executablePath: String, profile: T3AntigravityProfile) async -> LiveQuotaResult? {
+        let profilePath = profile.profilePath
+        let displayName = profile.displayName
+        // 若配置强制文件存储令牌但磁盘无 oauth token 文件，说明当前在 T3 中尚未登录，无需启动子进程
+        let tokenFile = "\(profilePath)/antigravity-acp/antigravity-oauth-token"
+        if profile.customEnv["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == "1" && !FileManager.default.fileExists(atPath: tokenFile) {
+            return nil
+        }
+        
         let spawnInfo: (pid: Int32, proc: Process, inPipe: Pipe, outPipe: Pipe)? = await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 let proc = Process()
@@ -847,6 +873,10 @@ final class LocalIDEService: @unchecked Sendable {
                 env["GEMINI_HOME"] = profilePath
                 env["AGY_ACP_FORCE_FILE_STORAGE"] = "1"
                 env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+                env["SSH_CONNECTION"] = "127.0.0.1 0 127.0.0.1 0"
+                for (k, v) in profile.customEnv {
+                    env[k] = v
+                }
                 proc.environment = env
                 
                 let inPipe = Pipe()
@@ -937,7 +967,7 @@ final class LocalIDEService: @unchecked Sendable {
         for attempt in 0..<4 {
             let ports = findPorts(for: Int(sessionInfo.pid))
             for port in ports {
-                if var res = await queryEndpoint(scheme: "https", port: port, csrfToken: "") {
+                if var res = await queryEndpoint(scheme: "https", port: port, csrfToken: "", useProbeSession: true) {
                     if let email = res.userEmail, !email.isEmpty {
                         res.t3ProfilePath = canonicalPath(profilePath)
                         res.t3DisplayName = displayName

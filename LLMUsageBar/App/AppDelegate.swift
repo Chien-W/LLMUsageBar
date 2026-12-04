@@ -1,14 +1,21 @@
 import Cocoa
 import SwiftUI
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+final class FloatingPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     static private(set) var shared: AppDelegate?
     
     var statusItem: NSStatusItem?
-    var popover: NSPopover?
+    var panel: FloatingPanel?
     
     private var eventMonitor: Any?
     private var lastCloseTimestamp: TimeInterval = 0
+    private var hasCustomPanelPosition: Bool = false
+    private var isProgrammaticMove: Bool = false
     
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppDelegate.shared = self
@@ -21,7 +28,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         NSApp.setActivationPolicy(.accessory)
         
         setupStatusItem()
-        setupPopover()
+        setupFloatingPanel()
+        
+        Task { @MainActor in
+            AppState.shared.syncTelemetryTimerState()
+        }
     }
     
     /// 注入带有标准编辑快捷键的系统菜单
@@ -75,14 +86,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         updateStatusItemTitle()
     }
     
-    private func setupPopover() {
-        let pop = NSPopover()
-        pop.behavior = .transient
-        pop.animates = true
-        pop.contentSize = NSSize(width: 380, height: 510)
-        pop.contentViewController = NSHostingController(rootView: MenuBarView())
-        pop.delegate = self
-        self.popover = pop
+    private func setupFloatingPanel() {
+        let contentRect = NSRect(x: 0, y: 0, width: 380, height: 550)
+        let p = FloatingPanel(
+            contentRect: contentRect,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        p.isFloatingPanel = true
+        p.level = .floating
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = true
+        p.hidesOnDeactivate = false
+        p.isMovable = true
+        p.isMovableByWindowBackground = false
+        p.delegate = self
+        
+        let hostingController = NSHostingController(rootView: MenuBarView())
+        hostingController.view.wantsLayer = true
+        hostingController.view.layer?.backgroundColor = NSColor.clear.cgColor
+        p.contentViewController = hostingController
+        p.setContentSize(NSSize(width: 380, height: 550))
+        self.panel = p
+    }
+    
+    private func positionPanelUnderStatusItem() {
+        guard let panel = panel else { return }
+        let panelSize = panel.frame.size
+        guard let button = statusItem?.button, let buttonWindow = button.window else { return }
+        
+        let buttonRect = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
+        let screenFrame = buttonWindow.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? .zero
+        
+        var x = buttonRect.midX - panelSize.width / 2.0
+        var y = buttonRect.minY - panelSize.height - 6.0
+        
+        if screenFrame != .zero {
+            x = max(screenFrame.minX + 8, min(x, screenFrame.maxX - panelSize.width - 8))
+            y = max(screenFrame.minY + 8, y)
+        }
+        
+        isProgrammaticMove = true
+        panel.setFrameOrigin(NSPoint(x: x, y: y))
+        isProgrammaticMove = false
     }
     
     @objc private func handleStatusItemClick(_ sender: NSStatusBarButton) {
@@ -99,44 +148,85 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             return
         }
         
-        guard let pop = popover else { return }
+        guard let panel = panel else { return }
         
-        if pop.isShown {
-            closePopover()
+        if panel.isVisible {
+            Task { @MainActor in
+                if AppState.shared.isPinned {
+                    panel.makeKeyAndOrderFront(nil)
+                    NSApp.activate(ignoringOtherApps: true)
+                } else {
+                    self.closePopover()
+                }
+            }
         } else {
             showPopover()
         }
     }
     
     func showPopover() {
-        guard let button = statusItem?.button, let pop = popover else { return }
-        pop.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        guard let panel = panel else { return }
+        if !hasCustomPanelPosition {
+            positionPanelUnderStatusItem()
+        }
+        panel.makeKeyAndOrderFront(nil)
         // 激活应用并聚焦，确保输入框可以获得键盘焦点并响应快捷键
         NSApp.activate(ignoringOtherApps: true)
-        startEventMonitor()
+        
         Task { @MainActor in
+            AppState.shared.isPopoverVisible = true
             AppState.shared.startLiveTelemetryPolling()
+            if !AppState.shared.isPinned {
+                self.startEventMonitor()
+            } else {
+                self.stopEventMonitor()
+            }
             await AppState.shared.refreshIfStale(minAge: 10)
         }
     }
     
-    func closePopover() {
-        guard let pop = popover, pop.isShown else { return }
-        stopEventMonitor()
+    func closePopover(force: Bool = false) {
+        guard let panel = panel, panel.isVisible else { return }
         lastCloseTimestamp = ProcessInfo.processInfo.systemUptime
-        pop.performClose(nil)
+        
         Task { @MainActor in
+            if AppState.shared.isPinned && !force {
+                return
+            }
+            self.stopEventMonitor()
+            self.lastCloseTimestamp = ProcessInfo.processInfo.systemUptime
+            panel.orderOut(nil)
+            if !AppState.shared.isPinned {
+                self.hasCustomPanelPosition = false
+            }
+            AppState.shared.isPopoverVisible = false
             AppState.shared.stopLiveTelemetryPolling()
+        }
+    }
+    
+    func updatePinnedAppearance() {
+        Task { @MainActor in
+            let pinned = AppState.shared.isPinned
+            if pinned {
+                self.stopEventMonitor()
+                self.panel?.level = .floating
+            } else if self.panel?.isVisible == true {
+                self.startEventMonitor()
+            }
         }
     }
     
     private func startEventMonitor() {
         stopEventMonitor()
-        // 监听全局鼠标点击事件（桌面、其他窗口、菜单栏空白处等）
-        // 当用户点击弹窗外部的任何地方时，立即关闭 popover
+        // 非图钉固定模式下，点击弹窗外部任意位置立即关闭面板
         eventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
             DispatchQueue.main.async {
-                self?.closePopover()
+                guard let self = self, let panel = self.panel, panel.isVisible else { return }
+                let mouseLoc = NSEvent.mouseLocation
+                if panel.frame.contains(mouseLoc) {
+                    return
+                }
+                self.closePopover()
             }
         }
     }
@@ -148,13 +238,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
     
-    // MARK: - NSPopoverDelegate
-    func popoverDidClose(_ notification: Notification) {
-        stopEventMonitor()
-        lastCloseTimestamp = ProcessInfo.processInfo.systemUptime
-        Task { @MainActor in
-            AppState.shared.stopLiveTelemetryPolling()
-        }
+    // MARK: - NSWindowDelegate
+    func windowDidMove(_ notification: Notification) {
+        guard !isProgrammaticMove, (notification.object as? NSWindow) === panel else { return }
+        hasCustomPanelPosition = true
     }
     
     private func showContextMenu() {
@@ -182,8 +269,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         Task { @MainActor in
             AppState.shared.selectedTab = .accounts
             AppState.shared.isAddingAccount = true
-            if let pop = popover, !pop.isShown {
+            if panel?.isVisible != true {
                 showPopover()
+            } else {
+                panel?.makeKeyAndOrderFront(nil)
+                NSApp.activate(ignoringOtherApps: true)
             }
         }
     }
@@ -191,8 +281,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     @objc private func openAccountsTab() {
         Task { @MainActor in
             AppState.shared.selectedTab = .accounts
-            if let pop = popover, !pop.isShown {
+            if panel?.isVisible != true {
                 showPopover()
+            } else {
+                panel?.makeKeyAndOrderFront(nil)
+                NSApp.activate(ignoringOtherApps: true)
             }
         }
     }
@@ -211,11 +304,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             
             let state = AppState.shared
             let mode = ConfigManager.shared.statusDisplayMode
+            
+            if mode == .dualTelemetry {
+                let topText: String
+                if let turn = state.t3Telemetry?.primaryDisplayTurn {
+                    let inTok = T3TelemetryService.formatRate(turn.effectiveInputTokPerSec)
+                    let outTok = T3TelemetryService.formatRate(turn.effectiveOutputTokPerSec)
+                    topText = "↑\(inTok) ↓\(outTok)/s"
+                } else {
+                    topText = "↑0 ↓0/s"
+                }
+                let upNet = NetworkSpeedStats.formatCompactRate(state.networkStats.uploadBytesPerSec)
+                let downNet = NetworkSpeedStats.formatCompactRate(state.networkStats.downloadBytesPerSec)
+                let bottomText = "↑\(upNet) ↓\(downNet)"
+                
+                button.imagePosition = .imageOnly
+                button.title = ""
+                button.image = self.renderDualTelemetryImage(topText: topText, bottomText: bottomText)
+                return
+            }
+            
+            button.imagePosition = .imageLeft
             let image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "LLM Usage Monitor")
             image?.isTemplate = true
             button.image = image
             
             switch mode {
+            case .dualTelemetry:
+                button.title = ""
             case .iconOnly:
                 button.title = ""
             case .accountCount:
@@ -234,5 +350,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 }
             }
         }
+    }
+    
+    private func renderDualTelemetryImage(topText: String, bottomText: String) -> NSImage {
+        let barHeight: CGFloat = 22.0
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 9.0, weight: .medium)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: NSColor.black
+        ]
+        
+        let topAttr = NSAttributedString(string: topText, attributes: attrs)
+        let bottomAttr = NSAttributedString(string: bottomText, attributes: attrs)
+        let topSize = topAttr.size()
+        let bottomSize = bottomAttr.size()
+        
+        let symbolConfig = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)
+            .applying(NSImage.SymbolConfiguration(paletteColors: [.black]))
+        let symbolImg = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "LLM Usage Monitor")?
+            .withSymbolConfiguration(symbolConfig)
+        let symbolSize = symbolImg?.size ?? NSSize(width: 15, height: 15)
+        
+        let textX = ceil(symbolSize.width) + 4.0
+        let textWidth = max(ceil(topSize.width), ceil(bottomSize.width))
+        let totalWidth = textX + textWidth + 2.0
+        
+        let image = NSImage(size: NSSize(width: totalWidth, height: barHeight), flipped: false) { _ in
+            if let sym = symbolImg {
+                let symRect = NSRect(
+                    x: 0,
+                    y: (barHeight - symbolSize.height) / 2.0,
+                    width: symbolSize.width,
+                    height: symbolSize.height
+                )
+                sym.draw(in: symRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+            }
+            
+            let topY = barHeight - topSize.height - 0.5
+            let bottomY: CGFloat = 0.5
+            topAttr.draw(at: NSPoint(x: textX, y: topY))
+            bottomAttr.draw(at: NSPoint(x: textX, y: bottomY))
+            return true
+        }
+        image.isTemplate = true
+        return image
     }
 }

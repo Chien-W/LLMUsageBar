@@ -1,8 +1,9 @@
 import SwiftUI
 
-/// 监控概览页中的紧凑型 T3 Code 实时速率卡片
+/// 监控概览页中的紧凑型 T3 Code 实时速率 + 本机网络上下行速率卡片
 struct T3TelemetryBannerCard: View {
     let snapshot: T3TelemetrySnapshot?
+    let networkStats: NetworkSpeedStats
     let onOpenDetail: () -> Void
     
     @Environment(\.colorScheme) var colorScheme
@@ -17,109 +18,152 @@ struct T3TelemetryBannerCard: View {
     }
     
     var body: some View {
-        if let snap = snapshot, snap.isInstalled {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 6) {
-                    Image(systemName: "waveform.path.ecg")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(.accentColor)
-                    
-                    Text("T3 Code 实时速率")
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundColor(Color(NSColor.labelColor))
-                    
-                    if !snap.activeTurns.isEmpty {
-                        HStack(spacing: 4) {
-                            Circle()
-                                .fill(Color(red: 0.20, green: 0.82, blue: 0.40))
-                                .frame(width: 6, height: 6)
-                            Text("运行中 (\(snap.activeTurns.count))")
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .foregroundColor(Color(red: 0.20, green: 0.82, blue: 0.40))
-                        }
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "waveform.path.ecg")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.accentColor)
+                
+                Text("T3 Code 实时速率")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundColor(Color(NSColor.labelColor))
+                
+                if let snap = snapshot, !snap.activeTurns.isEmpty {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(Color(red: 0.20, green: 0.82, blue: 0.40))
+                            .frame(width: 6, height: 6)
+                        Text("运行中 (\(snap.activeTurns.count))")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundColor(Color(red: 0.20, green: 0.82, blue: 0.40))
+                    }
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(Color.green.opacity(0.12))
+                    .cornerRadius(4)
+                } else if let snap = snapshot, snap.totalTurns24h > 0 {
+                    Text("今日 \(snap.totalTurns24h) 轮")
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundColor(Color(NSColor.secondaryLabelColor))
                         .padding(.horizontal, 5)
                         .padding(.vertical, 2)
-                        .background(Color.green.opacity(0.12))
+                        .background(Color(NSColor.windowBackgroundColor).opacity(0.8))
                         .cornerRadius(4)
-                    } else if snap.totalTurns24h > 0 {
-                        Text("今日 \(snap.totalTurns24h) 轮")
-                            .font(.system(size: 9.5, weight: .medium))
-                            .foregroundColor(Color(NSColor.secondaryLabelColor))
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
-                            .background(Color(NSColor.windowBackgroundColor).opacity(0.8))
-                            .cornerRadius(4)
+                }
+                
+                Spacer()
+                
+                Button(action: onOpenDetail) {
+                    HStack(spacing: 2) {
+                        Text("明细")
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
                     }
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundColor(.accentColor)
+                }
+                .buttonStyle(.plain)
+            }
+            
+            if let snap = snapshot, snap.isInstalled, let turn = snap.primaryDisplayTurn {
+                HStack(spacing: 8) {
+                    // 上行 Token 速率
+                    metricBox(
+                        arrow: "arrow.up.circle.fill",
+                        arrowColor: .blue,
+                        label: "上行 Input",
+                        rateText: "\(T3TelemetryService.formatRate(turn.effectiveInputTokPerSec)) tok/s",
+                        subText: turn.inputTokens > 0
+                            ? "\(T3TelemetryService.formatTokens(turn.inputTokens)) · 缓存 \(turn.cacheHitPct)%"
+                            : "等待上行统计"
+                    )
+                    
+                    // 下行 Token 速率
+                    metricBox(
+                        arrow: "arrow.down.circle.fill",
+                        arrowColor: Color(red: 0.20, green: 0.82, blue: 0.40),
+                        label: "下行 Output",
+                        rateText: "\(turn.isEstimated ? "~" : "")\(T3TelemetryService.formatRate(turn.effectiveOutputTokPerSec)) tok/s",
+                        subText: "\(T3TelemetryService.formatTokens(turn.outputTokens)) · \(T3TelemetryService.formatDuration(turn.durationSec))"
+                    )
+                }
+                
+                HStack(spacing: 6) {
+                    Text("\(turn.instanceDisplayName) · \(turn.model)")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(Color(NSColor.secondaryLabelColor))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                     
                     Spacer()
                     
-                    Button(action: onOpenDetail) {
-                        HStack(spacing: 2) {
-                            Text("明细")
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 9, weight: .semibold))
-                        }
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundColor(.accentColor)
-                    }
-                    .buttonStyle(.plain)
+                    Text(turn.isRunning ? "实时采样中" : "最近完成轮次")
+                        .font(.system(size: 9.5))
+                        .foregroundColor(Color(NSColor.tertiaryLabelColor))
                 }
-                
-                if let turn = snap.primaryDisplayTurn {
-                    HStack(spacing: 8) {
-                        // 上行速率
-                        metricBox(
-                            arrow: "arrow.up.circle.fill",
-                            arrowColor: .blue,
-                            label: "上行 Input",
-                            rateText: "\(T3TelemetryService.formatRate(turn.effectiveInputTokPerSec)) tok/s",
-                            subText: turn.inputTokens > 0
-                                ? "\(T3TelemetryService.formatTokens(turn.inputTokens)) · 缓存 \(turn.cacheHitPct)%"
-                                : "等待上行统计"
-                        )
-                        
-                        // 下行速率
-                        metricBox(
-                            arrow: "arrow.down.circle.fill",
-                            arrowColor: Color(red: 0.20, green: 0.82, blue: 0.40),
-                            label: "下行 Output",
-                            rateText: "\(turn.isEstimated ? "~" : "")\(T3TelemetryService.formatRate(turn.effectiveOutputTokPerSec)) tok/s",
-                            subText: "\(T3TelemetryService.formatTokens(turn.outputTokens)) · \(T3TelemetryService.formatDuration(turn.durationSec))"
-                        )
-                    }
-                    
-                    HStack(spacing: 6) {
-                        Text("\(turn.instanceDisplayName) · \(turn.model)")
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundColor(Color(NSColor.secondaryLabelColor))
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                        
-                        Spacer()
-                        
-                        Text(turn.isRunning ? "实时采样中" : "最近完成轮次")
-                            .font(.system(size: 9.5))
-                            .foregroundColor(Color(NSColor.tertiaryLabelColor))
-                    }
-                } else {
-                    Text("暂无最近 T3 Code 对话吞吐记录，开始对话后将自动采集。")
-                        .font(.system(size: 10.5))
+            } else {
+                Text("暂无最近 T3 Code 对话吞吐记录，开始对话后将自动采集。")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(Color(NSColor.secondaryLabelColor))
+            }
+            
+            // 下方嵌入：本机网络实时上下行速率条
+            HStack(spacing: 8) {
+                HStack(spacing: 4) {
+                    Image(systemName: "network")
+                        .font(.system(size: 10))
+                        .foregroundColor(Color(NSColor.secondaryLabelColor))
+                    Text("网络")
+                        .font(.system(size: 10, weight: .medium))
                         .foregroundColor(Color(NSColor.secondaryLabelColor))
                 }
+                
+                Spacer(minLength: 4)
+                
+                HStack(spacing: 3) {
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundColor(.orange)
+                    Text(NetworkSpeedStats.formatDetailedRate(networkStats.uploadBytesPerSec))
+                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                        .foregroundColor(Color(NSColor.labelColor))
+                }
+                
+                Text("·")
+                    .foregroundColor(Color(NSColor.tertiaryLabelColor))
+                
+                HStack(spacing: 3) {
+                    Image(systemName: "arrow.down")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundColor(Color(red: 0.20, green: 0.82, blue: 0.40))
+                    Text(NetworkSpeedStats.formatDetailedRate(networkStats.downloadBytesPerSec))
+                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                        .foregroundColor(Color(NSColor.labelColor))
+                }
             }
-            .padding(11)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6)
             .background(
-                RoundedRectangle(cornerRadius: 12)
-                    .fill(cardBackground)
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(isDark ? Color.black.opacity(0.25) : Color(NSColor.windowBackgroundColor).opacity(0.75))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 12)
-                            .stroke(borderColor, lineWidth: 1)
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(borderColor, lineWidth: 0.7)
                     )
-                    .shadow(color: Color.black.opacity(isDark ? 0.25 : 0.05), radius: 4, x: 0, y: 1)
             )
-            .contentShape(Rectangle())
-            .onTapGesture(perform: onOpenDetail)
         }
+        .padding(11)
+        .background(
+            RoundedRectangle(cornerRadius: 12)
+                .fill(cardBackground)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12)
+                        .stroke(borderColor, lineWidth: 1)
+                )
+                .shadow(color: Color.black.opacity(isDark ? 0.25 : 0.05), radius: 4, x: 0, y: 1)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onOpenDetail)
     }
     
     private func metricBox(arrow: String, arrowColor: Color, label: String, rateText: String, subText: String) -> some View {
@@ -218,6 +262,56 @@ struct TelemetryView: View {
             }
             
             if let snap = snap, snap.isInstalled {
+                // 0. 本机网络实时上下行速率
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("🌐 本机网络实时速率")
+                        .font(.system(size: 11.5, weight: .bold))
+                    
+                    HStack(spacing: 8) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "arrow.up.circle.fill")
+                                .font(.system(size: 13))
+                                .foregroundColor(.orange)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("上传速率")
+                                    .font(.system(size: 9.5))
+                                    .foregroundColor(Color(NSColor.secondaryLabelColor))
+                                Text(NetworkSpeedStats.formatDetailedRate(state.networkStats.uploadBytesPerSec))
+                                    .font(.system(size: 12.5, weight: .bold, design: .rounded))
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8)
+                                .fill(innerBg)
+                                .overlay(RoundedRectangle(cornerRadius: 8).stroke(borderColor, lineWidth: 0.7))
+                        )
+                        
+                        HStack(spacing: 6) {
+                            Image(systemName: "arrow.down.circle.fill")
+                                .font(.system(size: 13))
+                                .foregroundColor(Color(red: 0.20, green: 0.82, blue: 0.40))
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("下载速率")
+                                    .font(.system(size: 9.5))
+                                    .foregroundColor(Color(NSColor.secondaryLabelColor))
+                                Text(NetworkSpeedStats.formatDetailedRate(state.networkStats.downloadBytesPerSec))
+                                    .font(.system(size: 12.5, weight: .bold, design: .rounded))
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8)
+                                .fill(innerBg)
+                                .overlay(RoundedRectangle(cornerRadius: 8).stroke(borderColor, lineWidth: 0.7))
+                        )
+                    }
+                }
+                .padding(11)
+                .background(cardSurface)
+                
                 // 1. 当前活跃或最新轮次仪表盘
                 if !snap.activeTurns.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {

@@ -41,7 +41,7 @@ struct SettingsView: View {
                     }
                     .labelsHidden()
                     .controlSize(.small)
-                    .frame(width: 90)
+                    .frame(width: 145)
                     .onChange(of: state.statusDisplayMode) { _, _ in
                         state.saveGlobalSettings()
                     }

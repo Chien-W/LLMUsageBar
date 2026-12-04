@@ -1,4 +1,20 @@
 import SwiftUI
+import AppKit
+
+/// 用于仅在顶部标题栏区域触发原生窗口拖拽（不干扰下方卡片拖拽或按钮点击）
+struct WindowDragHandleView: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        DraggableHeaderNSView()
+    }
+    func updateNSView(_ nsView: NSView, context: Context) {}
+}
+
+final class DraggableHeaderNSView: NSView {
+    override var mouseDownCanMoveWindow: Bool { true }
+    override func mouseDown(with event: NSEvent) {
+        window?.performDrag(with: event)
+    }
+}
 
 struct MenuBarView: View {
     @ObservedObject var state = AppState.shared
@@ -34,17 +50,39 @@ struct MenuBarView: View {
                 .padding(14)
             }
         }
-        .frame(width: 380, height: 530)
-        // 关键：背景严格跟随系统窗口背景色，浅色模式为清新浅灰/白，深色模式为原生暗黑，不再强制全黑
+        .frame(width: 380, height: 550)
         .background(Color(NSColor.windowBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.12), lineWidth: 1)
+        )
     }
     
     private var headerView: some View {
         VStack(spacing: 8) {
-            HStack {
-                HStack(spacing: 6) {
+            HStack(spacing: 6) {
+                // 左上角 📌 图钉固定按钮
+                Button(action: {
+                    state.isPinned.toggle()
+                    AppDelegate.shared?.updatePinnedAppearance()
+                }) {
+                    Image(systemName: state.isPinned ? "pin.fill" : "pin")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .rotationEffect(.degrees(state.isPinned ? 0 : 45))
+                        .foregroundColor(state.isPinned ? .white : Color(NSColor.secondaryLabelColor))
+                        .frame(width: 22, height: 22)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6)
+                                .fill(state.isPinned ? Color.accentColor : Color.primary.opacity(isDark ? 0.08 : 0.05))
+                        )
+                }
+                .buttonStyle(.plain)
+                .help(state.isPinned ? "已固定窗口（点击取消固定）" : "固定窗口在屏幕最前（可拖动顶部标题栏移动）")
+                
+                HStack(spacing: 5) {
                     Image(systemName: "gauge.with.needle.fill")
-                        .font(.system(size: 14))
+                        .font(.system(size: 13.5))
                         .foregroundColor(Color(red: 0.20, green: 0.82, blue: 0.40))
                     Text("AI 用量与额度监控")
                         .font(.system(size: 13, weight: .bold))
@@ -68,6 +106,7 @@ struct MenuBarView: View {
                 .buttonStyle(.plain)
                 .help("添加新账号")
             }
+            .background(WindowDragHandleView())
             
             // 导航切换
             HStack(spacing: 4) {
