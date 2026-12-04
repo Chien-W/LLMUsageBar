@@ -158,102 +158,78 @@ final class AppState: ObservableObject {
         let now = Date()
         self.lastRefreshTime = now
         
-        // 1. 直连本地 Antigravity 语言服务器 RPC
-        if let live = await LocalIDEService.shared.fetchQuota() {
+        // 1. 并发拉取所有本机 Antigravity 账号（桌面 IDE + T3 Code 多账号实例）
+        let liveResults = await LocalIDEService.shared.fetchAllQuotas()
+        var syncedGoogleAccountIds = Set<UUID>()
+        
+        if !liveResults.isEmpty {
             self.isIdeConnected = true
-            let portStr = "Port \(live.port)"
-            self.ideConnectionStatusText = "🟢 IDE 官方接口实时核对中 (\(portStr))"
-            
-            // 找到或关联与当前 IDE 登录邮箱匹配的 Google 账号（支持多账号切换）
-            let targetAccIdx: Int?
-            if let uEmail = live.userEmail, !uEmail.isEmpty,
-               let matchIdx = accounts.firstIndex(where: { $0.provider == .google && $0.email.lowercased() == uEmail.lowercased() }) {
-                targetAccIdx = matchIdx
-            } else if let ideIdx = accounts.firstIndex(where: { $0.provider == .google && $0.apiKey.isEmpty }) {
-                targetAccIdx = ideIdx
+            if liveResults.count > 1 {
+                self.ideConnectionStatusText = "🟢 已同步 \(liveResults.count) 个 Antigravity 账号"
             } else {
-                targetAccIdx = accounts.firstIndex(where: { $0.provider == .google })
+                self.ideConnectionStatusText = "🟢 \(liveResults[0].sourceLabel) (Port \(liveResults[0].port))"
             }
             
-            if let accIdx = targetAccIdx {
-                if let uEmail = live.userEmail, !uEmail.isEmpty {
+            for live in liveResults {
+                let uEmail = (live.userEmail ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                
+                // 优先按邮箱精准匹配；若无匹配则认领尚未绑定邮箱的本地免 Key Google 占位账号；仍无则自动新增卡片
+                let accIdx: Int
+                if !uEmail.isEmpty,
+                   let matchIdx = accounts.firstIndex(where: { $0.provider == .google && $0.apiKey.isEmpty && $0.email.lowercased() == uEmail.lowercased() }) {
+                    accIdx = matchIdx
+                } else if let emptyPlaceholderIdx = accounts.firstIndex(where: { $0.provider == .google && $0.apiKey.isEmpty && $0.email.isEmpty && !syncedGoogleAccountIds.contains($0.id) }) {
+                    accIdx = emptyPlaceholderIdx
+                } else if uEmail.isEmpty,
+                          let firstIdeIdx = accounts.firstIndex(where: { $0.provider == .google && $0.apiKey.isEmpty && !syncedGoogleAccountIds.contains($0.id) }) {
+                    accIdx = firstIdeIdx
+                } else {
+                    let newAcc = Account(
+                        name: buildGoogleDisplayName(tier: live.userTier, t3DisplayName: live.t3DisplayName),
+                        email: uEmail,
+                        provider: .google,
+                        apiKey: "",
+                        isEnabled: true,
+                        createdAt: now,
+                        modelGroups: [],
+                        sourceHint: live.sourceLabel
+                    )
+                    if let lastGoogleIdx = accounts.lastIndex(where: { $0.provider == .google }) {
+                        accounts.insert(newAcc, at: lastGoogleIdx + 1)
+                        accIdx = lastGoogleIdx + 1
+                    } else {
+                        accounts.insert(newAcc, at: 0)
+                        accIdx = 0
+                    }
+                }
+                
+                syncedGoogleAccountIds.insert(accounts[accIdx].id)
+                if !uEmail.isEmpty {
                     accounts[accIdx].email = uEmail
                 }
-                if let uTier = live.userTier, !uTier.isEmpty {
-                    if accounts[accIdx].name.isEmpty || accounts[accIdx].name.contains("Google AI") || accounts[accIdx].name == "Google (Gemini)" {
-                        accounts[accIdx].name = uTier
-                    }
+                accounts[accIdx].sourceHint = live.sourceLabel
+                
+                let autoName = buildGoogleDisplayName(tier: live.userTier, t3DisplayName: live.t3DisplayName)
+                if !autoName.isEmpty && isAutoManagedGoogleName(accounts[accIdx].name) {
+                    accounts[accIdx].name = autoName
                 }
                 
-                var updatedGroups: [ModelGroupQuota] = []
-                
-                for rpcGroup in live.groups {
-                    let gNameLower = rpcGroup.displayName.lowercased()
-                    let targetGroupId: String
-                    let targetGroupName: String
-                    let wTitle: String
-                    
-                    if gNameLower.contains("argon") {
-                        targetGroupId = "gemini_argon"
-                        targetGroupName = "Gemini 4 Argon"
-                        wTitle = "Gemini 4 Argon 剩余周额度"
-                    } else if gNameLower.contains("claude") || gNameLower.contains("gpt") || gNameLower.contains("3p") {
-                        targetGroupId = "claude_gpt"
-                        targetGroupName = "Claude 和 GPT 模型"
-                        wTitle = "剩余周额度"
-                    } else if gNameLower.contains("gemini") {
-                        targetGroupId = "gemini"
-                        targetGroupName = "Gemini 模型"
-                        wTitle = "剩余周额度"
-                    } else {
-                        targetGroupId = rpcGroup.displayName
-                            .lowercased()
-                            .replacingOccurrences(of: " ", with: "_")
-                        targetGroupName = rpcGroup.displayName
-                        wTitle = "剩余周额度"
-                    }
-                    
-                    var weeklyBucket = rpcGroup.buckets.first { $0.window.lowercased().contains("week") }
-                    let fiveHourBucket = rpcGroup.buckets.first { $0.window.lowercased().contains("5h") }
-                    
-                    if weeklyBucket == nil && fiveHourBucket == nil && !rpcGroup.buckets.isEmpty {
-                        weeklyBucket = rpcGroup.buckets[0]
-                    }
-                    
-                    let hasFiveHour = fiveHourBucket != nil
-                    
-                    let wDisabled = weeklyBucket?.isDisabled ?? false
-                    let fDisabled = fiveHourBucket?.isDisabled ?? false
-                    let wPct = wDisabled ? 0 : (weeklyBucket?.percentage ?? 100)
-                    let fPct = fDisabled ? 0 : (fiveHourBucket?.percentage ?? 100)
-                    let wDate = weeklyBucket?.resetTime ?? now.addingTimeInterval(7 * 86400)
-                    let fDate = fiveHourBucket?.resetTime ?? now.addingTimeInterval(5 * 3600)
-                    let wDesc = weeklyBucket?.localizedDescription ?? ""
-                    let fDesc = fiveHourBucket?.localizedDescription ?? ""
-                    
-                    updatedGroups.append(ModelGroupQuota(
-                        id: targetGroupId,
-                        name: targetGroupName,
-                        weeklyPct: wPct,
-                        fiveHourPct: fPct,
-                        weeklyDisabled: wDisabled,
-                        fiveHourDisabled: fDisabled,
-                        weeklyResetTarget: wDate,
-                        fiveHourResetTarget: fDate,
-                        weeklyDescription: wDesc,
-                        fiveHourDescription: fDesc,
-                        weeklyTitle: wTitle,
-                        fiveHourTitle: "剩余 5 小时限额",
-                        hasFiveHourQuota: hasFiveHour
-                    ))
-                }
-                
-                accounts[accIdx].modelGroups = updatedGroups
-                ConfigManager.shared.accounts = accounts
+                accountConnectionOverride[accounts[accIdx].id] = (true, live.sourceLabel)
+                accounts[accIdx].modelGroups = buildModelGroups(from: live, now: now)
             }
+            
+            // 标记未能同步到的本地免 Key Google 账号为离线状态
+            for acc in accounts where acc.provider == .google && acc.apiKey.isEmpty && !syncedGoogleAccountIds.contains(acc.id) {
+                accountConnectionOverride[acc.id] = (false, "离线 / 未连接")
+            }
+            
+            ConfigManager.shared.accounts = accounts
         } else {
             self.isIdeConnected = false
-            self.ideConnectionStatusText = "🟡 等待 IDE 语言服务就绪"
+            self.ideConnectionStatusText = "🟡 等待 IDE / T3 语言服务就绪"
+            for acc in accounts where acc.provider == .google && acc.apiKey.isEmpty {
+                accountConnectionOverride[acc.id] = (false, "等待 IDE / T3 启动")
+            }
         }
         
         // 2. 对于配置了 API Key 的其他独立账号（如智谱 AI 或手动 Gemini Key），拉取其真实状态
@@ -421,27 +397,12 @@ final class AppState: ObservableObject {
             let isConn: Bool
             let msg: String
             
-            if isLocalIde {
-                let isCurrentIdeUser: Bool
-                if let liveEmail = LocalIDEService.shared.cachedUserEmail, !liveEmail.isEmpty, !acc.email.isEmpty {
-                    isCurrentIdeUser = acc.email.lowercased() == liveEmail.lowercased()
-                } else {
-                    isCurrentIdeUser = true
-                }
-                
-                if isIdeConnected && isCurrentIdeUser {
-                    isConn = true
-                    msg = "IDE 实时直连"
-                } else if isIdeConnected && !isCurrentIdeUser {
-                    isConn = false
-                    msg = "IDE 离线 (请在 IDE 切换此账号)"
-                } else {
-                    isConn = false
-                    msg = "等待 IDE 启动"
-                }
-            } else if let override = accountConnectionOverride[acc.id] {
+            if let override = accountConnectionOverride[acc.id] {
                 isConn = override.isConnected
                 msg = override.message
+            } else if isLocalIde {
+                isConn = isIdeConnected
+                msg = acc.sourceHint ?? (isIdeConnected ? "IDE 实时直连" : "等待 IDE 启动")
             } else if isLocalCodex {
                 isConn = true
                 msg = "Codex 本地直连"
@@ -463,6 +424,92 @@ final class AppState: ObservableObject {
                 lastUpdated: now
             )
         }
+    }
+    
+    private func buildGoogleDisplayName(tier: String?, t3DisplayName: String?) -> String {
+        let cleanTier = (tier ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanT3 = (t3DisplayName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanT3.isEmpty && !cleanTier.isEmpty {
+            return "\(cleanT3) · \(cleanTier)"
+        }
+        if !cleanT3.isEmpty {
+            return cleanT3
+        }
+        return cleanTier.isEmpty ? "Google AI" : cleanTier
+    }
+    
+    private func isAutoManagedGoogleName(_ name: String) -> Bool {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return true }
+        return trimmed.contains("Google AI")
+            || trimmed.contains("Antigravity")
+            || trimmed.contains("agy")
+            || trimmed == "Google (Gemini)"
+            || trimmed == "T3 Antigravity"
+    }
+    
+    private func buildModelGroups(from live: LiveQuotaResult, now: Date) -> [ModelGroupQuota] {
+        var updatedGroups: [ModelGroupQuota] = []
+        for rpcGroup in live.groups {
+            let gNameLower = rpcGroup.displayName.lowercased()
+            let targetGroupId: String
+            let targetGroupName: String
+            let wTitle: String
+            
+            if gNameLower.contains("argon") {
+                targetGroupId = "gemini_argon"
+                targetGroupName = "Gemini 4 Argon"
+                wTitle = "Gemini 4 Argon 剩余周额度"
+            } else if gNameLower.contains("claude") || gNameLower.contains("gpt") || gNameLower.contains("3p") {
+                targetGroupId = "claude_gpt"
+                targetGroupName = "Claude 和 GPT 模型"
+                wTitle = "剩余周额度"
+            } else if gNameLower.contains("gemini") {
+                targetGroupId = "gemini"
+                targetGroupName = "Gemini 模型"
+                wTitle = "剩余周额度"
+            } else {
+                targetGroupId = rpcGroup.displayName
+                    .lowercased()
+                    .replacingOccurrences(of: " ", with: "_")
+                targetGroupName = rpcGroup.displayName
+                wTitle = "剩余周额度"
+            }
+            
+            var weeklyBucket = rpcGroup.buckets.first { $0.window.lowercased().contains("week") }
+            let fiveHourBucket = rpcGroup.buckets.first { $0.window.lowercased().contains("5h") }
+            
+            if weeklyBucket == nil && fiveHourBucket == nil && !rpcGroup.buckets.isEmpty {
+                weeklyBucket = rpcGroup.buckets[0]
+            }
+            
+            let hasFiveHour = fiveHourBucket != nil
+            let wDisabled = weeklyBucket?.isDisabled ?? false
+            let fDisabled = fiveHourBucket?.isDisabled ?? false
+            let wPct = wDisabled ? 0 : (weeklyBucket?.percentage ?? 100)
+            let fPct = fDisabled ? 0 : (fiveHourBucket?.percentage ?? 100)
+            let wDate = weeklyBucket?.resetTime ?? now.addingTimeInterval(7 * 86400)
+            let fDate = fiveHourBucket?.resetTime ?? now.addingTimeInterval(5 * 3600)
+            let wDesc = weeklyBucket?.localizedDescription ?? ""
+            let fDesc = fiveHourBucket?.localizedDescription ?? ""
+            
+            updatedGroups.append(ModelGroupQuota(
+                id: targetGroupId,
+                name: targetGroupName,
+                weeklyPct: wPct,
+                fiveHourPct: fPct,
+                weeklyDisabled: wDisabled,
+                fiveHourDisabled: fDisabled,
+                weeklyResetTarget: wDate,
+                fiveHourResetTarget: fDate,
+                weeklyDescription: wDesc,
+                fiveHourDescription: fDesc,
+                weeklyTitle: wTitle,
+                fiveHourTitle: "剩余 5 小时限额",
+                hasFiveHourQuota: hasFiveHour
+            ))
+        }
+        return updatedGroups
     }
     
     func addAccount(name: String, email: String, provider: ProviderType, apiKey: String) {

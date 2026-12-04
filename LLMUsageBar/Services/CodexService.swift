@@ -24,9 +24,9 @@ final class CodexService: @unchecked Sendable {
     
     func findCodexExecutable() -> String? {
         let candidates = [
-            "/usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex",
-            "/usr/local/bin/codex",
             "/opt/homebrew/bin/codex",
+            "/usr/local/bin/codex",
+            "/usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex",
             "\(NSHomeDirectory())/.local/bin/codex"
         ]
         for c in candidates {
@@ -128,85 +128,105 @@ final class CodexService: @unchecked Sendable {
                 proc.standardOutput = outPipe
                 proc.standardError = FileHandle.nullDevice
                 
+                let lock = NSLock()
+                var buffer = Data()
+                var rateLimitsResult: [String: Any]? = nil
+                var accountResult: [String: Any]? = nil
+                var usageResult: [String: Any]? = nil
+                var allReady = false
+                let coreSem = DispatchSemaphore(value: 0)
+                let allSem = DispatchSemaphore(value: 0)
+                
+                outPipe.fileHandleForReading.readabilityHandler = { handle in
+                    let chunk = handle.availableData
+                    if chunk.isEmpty {
+                        handle.readabilityHandler = nil
+                        coreSem.signal()
+                        allSem.signal()
+                        return
+                    }
+                    lock.lock()
+                    buffer.append(chunk)
+                    if let text = String(data: buffer, encoding: .utf8) {
+                        for line in text.components(separatedBy: "\n") {
+                            guard !line.isEmpty, let lineData = line.data(using: .utf8),
+                                  let json = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
+                                  let id = json["id"] as? Int else {
+                                continue
+                            }
+                            if id == 2 {
+                                accountResult = json["result"] as? [String: Any]
+                            } else if id == 3 {
+                                rateLimitsResult = json["result"] as? [String: Any]
+                            } else if id == 4 {
+                                usageResult = json["result"] as? [String: Any]
+                            }
+                        }
+                    }
+                    if rateLimitsResult != nil && accountResult != nil {
+                        coreSem.signal()
+                        if usageResult != nil && !allReady {
+                            allReady = true
+                            allSem.signal()
+                        }
+                    }
+                    lock.unlock()
+                }
+                
                 do {
                     try proc.run()
                 } catch {
+                    outPipe.fileHandleForReading.readabilityHandler = nil
                     continuation.resume(returning: nil)
                     return
                 }
                 
-                // 1. 初始化
+                // 1. 初始化 & 读取账号、实时配额与历史用量统计
                 let initJson = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"LLMUsageBar\",\"version\":\"1.0\"},\"protocolVersion\":\"2024-11-05\",\"capabilities\":{}}}\n"
-                inPipe.fileHandleForWriting.write(initJson.data(using: .utf8) ?? Data())
-                
-                // 2. 读取账号基本信息
                 let accountJson = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"account/read\",\"params\":{}}\n"
-                inPipe.fileHandleForWriting.write(accountJson.data(using: .utf8) ?? Data())
-                
-                // 3. 读取实时配额与限额
                 let rateLimitJson = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"account/rateLimits/read\",\"params\":null}\n"
-                inPipe.fileHandleForWriting.write(rateLimitJson.data(using: .utf8) ?? Data())
-                
-                // 4. 读取历史用量统计
                 let usageJson = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"account/usage/read\",\"params\":null}\n"
+                inPipe.fileHandleForWriting.write(initJson.data(using: .utf8) ?? Data())
+                inPipe.fileHandleForWriting.write(accountJson.data(using: .utf8) ?? Data())
+                inPipe.fileHandleForWriting.write(rateLimitJson.data(using: .utf8) ?? Data())
                 inPipe.fileHandleForWriting.write(usageJson.data(using: .utf8) ?? Data())
                 
-                var buffer = Data()
-                let handle = outPipe.fileHandleForReading
-                let start = Date()
-                var rateLimitsResult: [String: Any]? = nil
-                var accountResult: [String: Any]? = nil
-                var usageResult: [String: Any]? = nil
-                var coreReadyTime: Date? = nil
+                // 非阻塞限时等待，绝不让 availableData 卡死子进程
+                _ = coreSem.wait(timeout: .now() + 4.5)
+                lock.lock()
+                let hasCore = (rateLimitsResult != nil && accountResult != nil)
+                let alreadyAll = allReady
+                lock.unlock()
+                if hasCore && !alreadyAll {
+                    _ = allSem.wait(timeout: .now() + 0.8)
+                }
                 
-                while Date().timeIntervalSince(start) < 4.5 {
-                    let chunk = handle.availableData
-                    if chunk.isEmpty {
-                        Thread.sleep(forTimeInterval: 0.05)
-                        if let readyAt = coreReadyTime, Date().timeIntervalSince(readyAt) > 0.6 {
-                            break
-                        }
-                        continue
-                    }
-                    buffer.append(chunk)
-                    
-                    if let text = String(data: buffer, encoding: .utf8) {
-                        let lines = text.components(separatedBy: "\n")
-                        for line in lines {
-                            guard !line.isEmpty, let lineData = line.data(using: .utf8),
-                                  let json = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else {
-                                continue
-                            }
-                            if let id = json["id"] as? Int {
-                                if id == 2 {
-                                    accountResult = json["result"] as? [String: Any]
-                                } else if id == 3 {
-                                    rateLimitsResult = json["result"] as? [String: Any]
-                                } else if id == 4 {
-                                    usageResult = json["result"] as? [String: Any]
-                                }
-                            }
-                        }
-                    }
-                    
-                    if rateLimitsResult != nil && accountResult != nil {
-                        if usageResult != nil {
-                            break
-                        }
-                        if coreReadyTime == nil {
-                            coreReadyTime = Date()
-                        } else if Date().timeIntervalSince(coreReadyTime!) > 0.6 {
-                            break
-                        }
+                outPipe.fileHandleForReading.readabilityHandler = nil
+                try? inPipe.fileHandleForWriting.close()
+                try? outPipe.fileHandleForReading.close()
+                let pid = proc.processIdentifier
+                proc.terminate()
+                DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) {
+                    if proc.isRunning {
+                        kill(pid, SIGKILL)
                     }
                 }
                 
-                proc.terminate()
+                lock.lock()
+                let finalAccount = accountResult
+                let finalRateLimits = rateLimitsResult
+                let finalUsage = usageResult
+                lock.unlock()
+                
+                guard finalRateLimits != nil || finalAccount != nil else {
+                    continuation.resume(returning: nil)
+                    return
+                }
                 
                 // 解析各模块数据
                 var email = ""
                 var planType = "free"
-                if let acc = accountResult, let aObj = acc["account"] as? [String: Any] {
+                if let acc = finalAccount, let aObj = acc["account"] as? [String: Any] {
                     email = aObj["email"] as? String ?? ""
                     planType = aObj["planType"] as? String ?? "free"
                 }
@@ -227,7 +247,7 @@ final class CodexService: @unchecked Sendable {
                 var secDurationMins: Int? = nil
                 var availableResetCredits = 0
                 
-                if let rl = rateLimitsResult {
+                if let rl = finalRateLimits {
                     ordinaryAllowed = (rl["ordinaryUsageAllowed"] as? Bool) ?? true
                     if let resetObj = rl["rateLimitResetCredits"] as? [String: Any],
                        let count = (resetObj["availableCount"] as? NSNumber)?.intValue {
@@ -261,7 +281,7 @@ final class CodexService: @unchecked Sendable {
                 
                 var lifetimeTokens: Int? = nil
                 var streakDays: Int? = nil
-                if let u = usageResult, let sum = u["summary"] as? [String: Any] {
+                if let u = finalUsage, let sum = u["summary"] as? [String: Any] {
                     lifetimeTokens = (sum["lifetimeTokens"] as? NSNumber)?.intValue
                     streakDays = (sum["currentStreakDays"] as? NSNumber)?.intValue
                 }

@@ -260,7 +260,7 @@ struct AccountsManageView: View {
                         
                         // 凭据类型徽章
                         if isLocalIdeAccount {
-                            Text("⚡️ IDE 直连 (免 Key)")
+                            Text("⚡️ \(acc.sourceHint ?? "IDE 直连") (免 Key)")
                                 .font(.system(size: 9, weight: .medium))
                                 .foregroundColor(Color(red: 0.20, green: 0.82, blue: 0.40))
                                 .padding(.horizontal, 4)

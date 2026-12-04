@@ -81,6 +81,7 @@ struct Account: Identifiable, Codable, Equatable {
     var isEnabled: Bool
     var createdAt: Date
     var modelGroups: [ModelGroupQuota]
+    var sourceHint: String? = nil        // 来源标识，如 "T3 · agy主号" / "IDE + T3 · agy副号"
     
     init(
         id: UUID = UUID(),
@@ -90,7 +91,8 @@ struct Account: Identifiable, Codable, Equatable {
         apiKey: String = "",
         isEnabled: Bool = true,
         createdAt: Date = Date(),
-        modelGroups: [ModelGroupQuota] = []
+        modelGroups: [ModelGroupQuota] = [],
+        sourceHint: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -100,6 +102,7 @@ struct Account: Identifiable, Codable, Equatable {
         self.isEnabled = isEnabled
         self.createdAt = createdAt
         self.modelGroups = modelGroups
+        self.sourceHint = sourceHint
     }
 }
 

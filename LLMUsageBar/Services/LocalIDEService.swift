@@ -1,4 +1,5 @@
 import Foundation
+import CommonCrypto
 
 final class InsecureSessionDelegate: NSObject, URLSessionDelegate {
     func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge, completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
@@ -35,9 +36,19 @@ struct LiveQuotaResult {
     let csrfToken: String
     let userEmail: String?
     let userTier: String?
+    var sourceLabel: String = "IDE 实时直连"
+    var t3DisplayName: String? = nil
+    var t3ProfilePath: String? = nil
 }
 
-final class LocalIDEService {
+private struct T3AntigravityProfile {
+    let instanceId: String
+    let displayName: String
+    let profilePath: String
+    let cachedEmail: String?
+}
+
+final class LocalIDEService: @unchecked Sendable {
     static let shared = LocalIDEService()
     
     private(set) var cachedUserEmail: String?
@@ -45,6 +56,8 @@ final class LocalIDEService {
     private var cachedScheme: String?
     private var cachedPort: Int?
     private var cachedCsrfToken: String?
+    private let profileEmailCacheKey = "kLLM_T3ProfileEmailMap_V1"
+    
     private lazy var session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 3
@@ -71,13 +84,168 @@ final class LocalIDEService {
         return nil
     }
     
+    /// 兼容旧调用：返回主桌面 IDE（或任意可用 Antigravity 实例）的最新配额
     func fetchQuota() async -> LiveQuotaResult? {
+        if let desktop = await fetchDesktopIDEQuota() {
+            return desktop
+        }
+        let all = await fetchAllQuotas()
+        return all.first
+    }
+    
+    /// 并发拉取所有本机 Antigravity 账号配额：
+    /// 1) 桌面端 Antigravity IDE (~/.gemini/antigravity/daemon/*.json & 旧版进程回退)
+    /// 2) T3 Code 正在运行的 antigravity acp 子进程 (直连其本地 gRPC/HTTP 端口，零启动开销)
+    /// 3) T3 Code 已配置但当前空闲的 Antigravity 实例 (~/.t3/userdata/settings.json -> 按需轻量 ACP 探针)
+    func fetchAllQuotas() async -> [LiveQuotaResult] {
+        var collected: [LiveQuotaResult] = []
+        var queriedProfiles = Set<String>()
+        var emailToIndex: [String: Int] = [:]
+        
+        // 1. 桌面 IDE（优先使用缓存端点或 daemon JSON）
+        if let ideRes = await fetchDesktopIDEQuota() {
+            collected.append(ideRes)
+            if let email = ideRes.userEmail?.lowercased(), !email.isEmpty {
+                emailToIndex[email] = 0
+            }
+        }
+        
+        // 2. 扫描已运行的 T3 antigravity acp 进程（直接查询，不重复启动）
+        let t3Profiles = discoverT3AntigravityProfiles()
+        let profileDisplayByPath = Dictionary(
+            uniqueKeysWithValues: t3Profiles.map { (canonicalPath($0.profilePath), $0.displayName) }
+        )
+        
+        let runningACPs = discoverRunningACPServers()
+        for server in runningACPs {
+            let normPath = server.profilePath.map { canonicalPath($0) }
+            let t3Name = normPath.flatMap { profileDisplayByPath[$0] }
+            for endpoint in server.endpoints {
+                if var res = await queryEndpoint(scheme: endpoint.scheme, port: endpoint.port, csrfToken: "") {
+                    res.t3ProfilePath = normPath
+                    res.t3DisplayName = t3Name
+                    res.sourceLabel = t3Name.map { "T3 · \($0)" } ?? "T3 ACP 直连"
+                    if let p = normPath {
+                        queriedProfiles.insert(p)
+                        if let e = res.userEmail, !e.isEmpty {
+                            saveCachedEmail(e, forProfilePath: p)
+                        }
+                    }
+                    mergeQuotaResult(res, into: &collected, emailToIndex: &emailToIndex)
+                    break
+                }
+            }
+        }
+        
+        // 3. 补全未在运行中的 T3 Code Antigravity 账号（例如 agy副号 / 空闲中的 agy主号）
+        var profilesToProbe: [T3AntigravityProfile] = []
+        for prof in t3Profiles {
+            let normPath = canonicalPath(prof.profilePath)
+            if queriedProfiles.contains(normPath) {
+                continue
+            }
+            // 若已知该 profile 的邮箱且步骤 1 (桌面 IDE) 刚拉取了同一邮箱的实时数据，则直接复用并合并标签，避免重复拉起子进程
+            if let knownEmail = prof.cachedEmail?.lowercased(),
+               let existingIdx = emailToIndex[knownEmail] {
+                var merged = collected[existingIdx]
+                merged.t3ProfilePath = normPath
+                merged.t3DisplayName = prof.displayName
+                if merged.sourceLabel.contains("IDE") {
+                    merged.sourceLabel = "IDE + \(prof.displayName)"
+                } else {
+                    merged.sourceLabel = "T3 · \(prof.displayName)"
+                }
+                collected[existingIdx] = merged
+                queriedProfiles.insert(normPath)
+                continue
+            }
+            profilesToProbe.append(prof)
+        }
+        
+        if !profilesToProbe.isEmpty, let agyExecutable = findT3AntigravityExecutable() {
+            let probedResults = await withTaskGroup(of: LiveQuotaResult?.self, returning: [LiveQuotaResult].self) { group in
+                for prof in profilesToProbe {
+                    group.addTask {
+                        return await self.probeT3ACPQuota(
+                            executablePath: agyExecutable,
+                            profilePath: prof.profilePath,
+                            displayName: prof.displayName
+                        )
+                    }
+                }
+                var out: [LiveQuotaResult] = []
+                for await item in group {
+                    if let item = item {
+                        out.append(item)
+                    }
+                }
+                return out
+            }
+            
+            for res in probedResults {
+                if let p = res.t3ProfilePath, let e = res.userEmail, !e.isEmpty {
+                    saveCachedEmail(e, forProfilePath: p)
+                }
+                mergeQuotaResult(res, into: &collected, emailToIndex: &emailToIndex)
+            }
+        }
+        
+        if let first = collected.first {
+            self.cachedUserEmail = first.userEmail
+            self.cachedUserTier = first.userTier
+        }
+        return collected
+    }
+    
+    private func mergeQuotaResult(
+        _ incoming: LiveQuotaResult,
+        into collected: inout [LiveQuotaResult],
+        emailToIndex: inout [String: Int]
+    ) {
+        if let email = incoming.userEmail?.lowercased(), !email.isEmpty,
+           let idx = emailToIndex[email] {
+            var existing = collected[idx]
+            if existing.t3DisplayName == nil, let t3Name = incoming.t3DisplayName {
+                existing.t3DisplayName = t3Name
+            }
+            if existing.t3ProfilePath == nil, let p = incoming.t3ProfilePath {
+                existing.t3ProfilePath = p
+            }
+            if existing.sourceLabel.contains("IDE"), let t3Name = existing.t3DisplayName {
+                existing.sourceLabel = "IDE + \(t3Name)"
+            }
+            // 若新结果分组更全则替换组数据
+            if incoming.groups.count > existing.groups.count {
+                collected[idx] = LiveQuotaResult(
+                    groups: incoming.groups,
+                    port: incoming.port,
+                    csrfToken: incoming.csrfToken,
+                    userEmail: incoming.userEmail ?? existing.userEmail,
+                    userTier: incoming.userTier ?? existing.userTier,
+                    sourceLabel: existing.sourceLabel,
+                    t3DisplayName: existing.t3DisplayName,
+                    t3ProfilePath: existing.t3ProfilePath
+                )
+            } else {
+                collected[idx] = existing
+            }
+            return
+        }
+        
+        let newIdx = collected.count
+        collected.append(incoming)
+        if let email = incoming.userEmail?.lowercased(), !email.isEmpty {
+            emailToIndex[email] = newIdx
+        }
+    }
+    
+    private func fetchDesktopIDEQuota() async -> LiveQuotaResult? {
         // 1. 优先使用缓存的协议、端口和 CSRF Token（0ms 级直接网络请求）
         if let scheme = cachedScheme, let port = cachedPort, let token = cachedCsrfToken {
-            if let result = await queryEndpoint(scheme: scheme, port: port, csrfToken: token) {
+            if var result = await queryEndpoint(scheme: scheme, port: port, csrfToken: token) {
+                result.sourceLabel = "IDE 实时直连"
                 return result
             }
-            // 缓存失效，清空
             self.cachedScheme = nil
             self.cachedPort = nil
             self.cachedCsrfToken = nil
@@ -92,10 +260,11 @@ final class LocalIDEService {
         // 3. 按优先级轮询已发现的监听端点
         for server in servers {
             for endpoint in server.endpoints {
-                if let result = await queryEndpoint(scheme: endpoint.scheme, port: endpoint.port, csrfToken: server.csrfToken) {
+                if var result = await queryEndpoint(scheme: endpoint.scheme, port: endpoint.port, csrfToken: server.csrfToken) {
                     self.cachedScheme = endpoint.scheme
                     self.cachedPort = endpoint.port
                     self.cachedCsrfToken = server.csrfToken
+                    result.sourceLabel = "IDE 实时直连"
                     return result
                 }
             }
@@ -112,7 +281,9 @@ final class LocalIDEService {
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue(csrfToken, forHTTPHeaderField: "x-codeium-csrf-token")
+        if !csrfToken.isEmpty {
+            req.setValue(csrfToken, forHTTPHeaderField: "x-codeium-csrf-token")
+        }
         req.httpBody = "{}".data(using: .utf8)
         
         do {
@@ -175,8 +346,6 @@ final class LocalIDEService {
             }
             
             let (uEmail, uTier) = await fetchUserInfo(scheme: scheme, port: port, csrfToken: csrfToken)
-            self.cachedUserEmail = uEmail
-            self.cachedUserTier = uTier
             return LiveQuotaResult(groups: groups, port: port, csrfToken: csrfToken, userEmail: uEmail, userTier: uTier)
         } catch {
             return nil
@@ -190,7 +359,9 @@ final class LocalIDEService {
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue(csrfToken, forHTTPHeaderField: "x-codeium-csrf-token")
+        if !csrfToken.isEmpty {
+            req.setValue(csrfToken, forHTTPHeaderField: "x-codeium-csrf-token")
+        }
         req.httpBody = "{}".data(using: .utf8)
         
         do {
@@ -467,5 +638,319 @@ final class LocalIDEService {
         } catch {
             return []
         }
+    }
+    
+    // MARK: - T3 Code Multi-Account Antigravity Discovery & ACP Probe
+    
+    private struct RunningACPServer {
+        let pid: Int
+        let profilePath: String?
+        let endpoints: [ServerEndpoint]
+    }
+    
+    private func canonicalPath(_ path: String) -> String {
+        return URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
+    }
+    
+    private func sha256Hex(_ str: String) -> String {
+        let data = Data(str.utf8)
+        var digest = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
+        data.withUnsafeBytes { bytes in
+            _ = CC_SHA256(bytes.baseAddress, CC_LONG(data.count), &digest)
+        }
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+    
+    private func loadCachedEmail(forProfilePath path: String) -> String? {
+        // 1. 若磁盘存在 antigravity-oauth-token，直接读取其真实 id_token_email
+        let tokenFile = URL(fileURLWithPath: path).appendingPathComponent("antigravity-acp/antigravity-oauth-token")
+        if let data = try? Data(contentsOf: tokenFile),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let email = json["id_token_email"] as? String, !email.isEmpty {
+            return email
+        }
+        // 2. 否则从 UserDefaults 缓存读取，并结合 acp-auth-state.json 验证是否失效
+        guard let map = UserDefaults.standard.dictionary(forKey: profileEmailCacheKey) as? [String: [String: Any]],
+              let entry = map[canonicalPath(path)],
+              let email = entry["email"] as? String, !email.isEmpty else {
+            return nil
+        }
+        let authStateURL = URL(fileURLWithPath: path).appendingPathComponent("antigravity-acp/cache/acp-auth-state.json")
+        let currentMtime = ((try? authStateURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)?.timeIntervalSince1970) ?? 0
+        let cachedMtime = (entry["authMtime"] as? Double) ?? 0
+        if abs(currentMtime - cachedMtime) > 1.0 {
+            return nil
+        }
+        return email
+    }
+    
+    private func saveCachedEmail(_ email: String, forProfilePath path: String) {
+        let norm = canonicalPath(path)
+        let authStateURL = URL(fileURLWithPath: norm).appendingPathComponent("antigravity-acp/cache/acp-auth-state.json")
+        let currentMtime = ((try? authStateURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)?.timeIntervalSince1970) ?? 0
+        var map = (UserDefaults.standard.dictionary(forKey: profileEmailCacheKey) as? [String: [String: Any]]) ?? [:]
+        map[norm] = [
+            "email": email,
+            "authMtime": currentMtime
+        ]
+        UserDefaults.standard.set(map, forKey: profileEmailCacheKey)
+    }
+    
+    private func discoverT3AntigravityProfiles() -> [T3AntigravityProfile] {
+        let t3Userdata = "\(NSHomeDirectory())/.t3/userdata"
+        let providersRoot = "\(t3Userdata)/providers/antigravity"
+        var profiles: [T3AntigravityProfile] = []
+        var seenPaths = Set<String>()
+        
+        // 1. 从 ~/.t3/userdata/settings.json 读取配置的 providerInstances
+        let settingsURL = URL(fileURLWithPath: "\(t3Userdata)/settings.json")
+        if let data = try? Data(contentsOf: settingsURL),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let instances = json["providerInstances"] as? [String: [String: Any]] {
+            // 让默认 "antigravity" 排在前面，其次按 displayName/key 排序
+            let sortedKeys = instances.keys.sorted { a, b in
+                if a == "antigravity" { return true }
+                if b == "antigravity" { return false }
+                return a < b
+            }
+            for instanceId in sortedKeys {
+                guard let cfg = instances[instanceId],
+                      (cfg["driver"] as? String) == "antigravity",
+                      (cfg["enabled"] as? Bool ?? true) else {
+                    continue
+                }
+                let hash = sha256Hex(instanceId)
+                let profilePath = "\(providersRoot)/\(hash)"
+                let authStatePath = "\(profilePath)/antigravity-acp/cache/acp-auth-state.json"
+                let tokenPath = "\(profilePath)/antigravity-acp/antigravity-oauth-token"
+                guard FileManager.default.fileExists(atPath: authStatePath) || FileManager.default.fileExists(atPath: tokenPath) else {
+                    continue
+                }
+                let displayName = (cfg["displayName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let effectiveName = (displayName?.isEmpty == false) ? displayName! : instanceId
+                let norm = canonicalPath(profilePath)
+                seenPaths.insert(norm)
+                profiles.append(T3AntigravityProfile(
+                    instanceId: instanceId,
+                    displayName: effectiveName,
+                    profilePath: norm,
+                    cachedEmail: loadCachedEmail(forProfilePath: norm)
+                ))
+            }
+        }
+        
+        // 2. 兜底扫描 ~/.t3/userdata/providers/antigravity/* 下未登记在 settings.json 的已登录目录
+        if let dirs = try? FileManager.default.contentsOfDirectory(atPath: providersRoot) {
+            for dir in dirs.sorted() {
+                let full = canonicalPath("\(providersRoot)/\(dir)")
+                if seenPaths.contains(full) { continue }
+                let authStatePath = "\(full)/antigravity-acp/cache/acp-auth-state.json"
+                let tokenPath = "\(full)/antigravity-acp/antigravity-oauth-token"
+                guard FileManager.default.fileExists(atPath: authStatePath) || FileManager.default.fileExists(atPath: tokenPath) else {
+                    continue
+                }
+                profiles.append(T3AntigravityProfile(
+                    instanceId: dir,
+                    displayName: "T3 Antigravity",
+                    profilePath: full,
+                    cachedEmail: loadCachedEmail(forProfilePath: full)
+                ))
+            }
+        }
+        
+        return profiles
+    }
+    
+    private func discoverRunningACPServers() -> [RunningACPServer] {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/ps")
+        proc.arguments = ["-axo", "pid,command"]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        
+        do {
+            try proc.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            guard let output = String(data: data, encoding: .utf8), !output.isEmpty else { return [] }
+            
+            var servers: [RunningACPServer] = []
+            for line in output.components(separatedBy: "\n") {
+                guard line.contains("antigravity") && line.contains(" acp ") && line.contains("--gemini-dir") else {
+                    continue
+                }
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                let components = trimmed.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
+                guard let first = components.first, let pid = Int(first) else { continue }
+                
+                var geminiDir: String? = nil
+                if let range = line.range(of: "--gemini-dir ") {
+                    let after = String(line[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+                    if let nextFlagRange = after.range(of: " --") {
+                        geminiDir = String(after[..<nextFlagRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+                    } else {
+                        geminiDir = after.components(separatedBy: .whitespaces).first
+                    }
+                }
+                
+                let ports = findPorts(for: pid)
+                if !ports.isEmpty {
+                    servers.append(RunningACPServer(
+                        pid: pid,
+                        profilePath: geminiDir.map { canonicalPath($0) },
+                        endpoints: ports.map { ServerEndpoint(scheme: "https", port: $0) }
+                    ))
+                }
+            }
+            return servers
+        } catch {
+            return []
+        }
+    }
+    
+    private func findT3AntigravityExecutable() -> String? {
+        let versionsRoot = URL(fileURLWithPath: "\(NSHomeDirectory())/.t3/tools/antigravity-acp", isDirectory: true)
+        guard let archDirs = try? FileManager.default.contentsOfDirectory(at: versionsRoot, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
+            return nil
+        }
+        var candidates: [(url: URL, mtime: Date)] = []
+        for archDir in archDirs {
+            let vDir = archDir.appendingPathComponent("versions", isDirectory: true)
+            guard let versions = try? FileManager.default.contentsOfDirectory(at: vDir, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]) else {
+                continue
+            }
+            for ver in versions {
+                let exe = ver.appendingPathComponent("antigravity")
+                if FileManager.default.isExecutableFile(atPath: exe.path) {
+                    let mtime = (try? exe.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                    candidates.append((exe, mtime))
+                }
+            }
+        }
+        return candidates.sorted { $0.mtime > $1.mtime }.first?.url.path
+    }
+    
+    /// 为空闲中的 T3 Code Antigravity 配置（如 agy副号 / agy主号）拉起一次性轻量 ACP 探针，读取完配额后立即清理进程
+    private func probeT3ACPQuota(executablePath: String, profilePath: String, displayName: String) async -> LiveQuotaResult? {
+        let spawnInfo: (pid: Int32, proc: Process, inPipe: Pipe, outPipe: Pipe)? = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: executablePath)
+                proc.arguments = [
+                    "acp",
+                    "--gemini-dir", profilePath,
+                    "--app-data-dir", "antigravity-acp",
+                    "--log-file", "/dev/null"
+                ]
+                var env = ProcessInfo.processInfo.environment
+                env["GEMINI_HOME"] = profilePath
+                env["AGY_ACP_FORCE_FILE_STORAGE"] = "1"
+                env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+                proc.environment = env
+                
+                let inPipe = Pipe()
+                let outPipe = Pipe()
+                proc.standardInput = inPipe
+                proc.standardOutput = outPipe
+                proc.standardError = FileHandle.nullDevice
+                
+                let lock = NSLock()
+                var buffer = Data()
+                var authDone = false
+                let sem = DispatchSemaphore(value: 0)
+                
+                outPipe.fileHandleForReading.readabilityHandler = { handle in
+                    let chunk = handle.availableData
+                    if chunk.isEmpty {
+                        handle.readabilityHandler = nil
+                        sem.signal()
+                        return
+                    }
+                    lock.lock()
+                    buffer.append(chunk)
+                    let text = String(data: buffer, encoding: .utf8) ?? ""
+                    let isReady = text.components(separatedBy: "\n").contains { line in
+                        guard let d = line.data(using: .utf8),
+                              let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                              let id = obj["id"] as? Int else {
+                            return false
+                        }
+                        return id == 2
+                    }
+                    if isReady && !authDone {
+                        authDone = true
+                        sem.signal()
+                    }
+                    lock.unlock()
+                }
+                
+                do {
+                    try proc.run()
+                } catch {
+                    outPipe.fileHandleForReading.readabilityHandler = nil
+                    continuation.resume(returning: nil)
+                    return
+                }
+                
+                let initReq = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{}}}\n"
+                let authReq = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"authenticate\",\"params\":{\"methodId\":\"oauth-personal\"}}\n"
+                inPipe.fileHandleForWriting.write(initReq.data(using: .utf8) ?? Data())
+                inPipe.fileHandleForWriting.write(authReq.data(using: .utf8) ?? Data())
+                
+                _ = sem.wait(timeout: .now() + 8.0)
+                outPipe.fileHandleForReading.readabilityHandler = nil
+                
+                lock.lock()
+                let ready = authDone
+                lock.unlock()
+                
+                if !ready {
+                    try? inPipe.fileHandleForWriting.close()
+                    try? outPipe.fileHandleForReading.close()
+                    proc.terminate()
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) {
+                        if proc.isRunning { kill(proc.processIdentifier, SIGKILL) }
+                    }
+                    continuation.resume(returning: nil)
+                    return
+                }
+                
+                continuation.resume(returning: (proc.processIdentifier, proc, inPipe, outPipe))
+            }
+        }
+        
+        guard let sessionInfo = spawnInfo else { return nil }
+        
+        defer {
+            try? sessionInfo.inPipe.fileHandleForWriting.close()
+            try? sessionInfo.outPipe.fileHandleForReading.close()
+            sessionInfo.proc.terminate()
+            let pid = sessionInfo.pid
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) {
+                if sessionInfo.proc.isRunning {
+                    kill(pid, SIGKILL)
+                }
+            }
+        }
+        
+        for attempt in 0..<4 {
+            let ports = findPorts(for: Int(sessionInfo.pid))
+            for port in ports {
+                if var res = await queryEndpoint(scheme: "https", port: port, csrfToken: "") {
+                    if let email = res.userEmail, !email.isEmpty {
+                        res.t3ProfilePath = canonicalPath(profilePath)
+                        res.t3DisplayName = displayName
+                        res.sourceLabel = "T3 · \(displayName)"
+                        return res
+                    }
+                }
+            }
+            if attempt < 3 {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+        }
+        
+        return nil
     }
 }

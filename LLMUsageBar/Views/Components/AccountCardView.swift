@@ -70,20 +70,23 @@ struct AccountCardView: View {
                 .foregroundColor(.accentColor)
             
             VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(account.name)
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundColor(Color(NSColor.labelColor))
-                    
-                    if !account.email.isEmpty {
-                        Text(account.email)
-                            .font(.system(size: 11))
-                            .foregroundColor(Color(NSColor.secondaryLabelColor))
-                    }
+                Text(account.name)
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(Color(NSColor.labelColor))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                
+                if !account.email.isEmpty {
+                    Text(account.email)
+                        .font(.system(size: 11))
+                        .foregroundColor(Color(NSColor.secondaryLabelColor))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                 }
             }
+            .layoutPriority(0)
             
-            Spacer()
+            Spacer(minLength: 6)
             
             let isConn = status?.isConnected ?? true
             let msg = status?.message ?? "IDE 实时直连"
@@ -94,7 +97,10 @@ struct AccountCardView: View {
                 Text(msg)
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundColor(isConn ? Color(red: 0.20, green: 0.82, blue: 0.40) : Color.orange)
+                    .lineLimit(1)
             }
+            .fixedSize(horizontal: true, vertical: false)
+            .layoutPriority(1)
             .padding(.horizontal, 6)
             .padding(.vertical, 2.5)
             .background(

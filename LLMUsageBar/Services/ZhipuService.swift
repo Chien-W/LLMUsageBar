@@ -152,10 +152,14 @@ final class ZhipuService {
                             let desc: String
                             if let rDate = resetDate {
                                 timeStr = timeFormatter.string(from: rDate)
-                                let diff = max(0, rDate.timeIntervalSince(now))
-                                let hours = Int(diff) / 3600
-                                let mins = (Int(diff) % 3600) / 60
-                                desc = "已使用 \(usedPct)% 5小时额度，将在 \(timeStr) 完全刷新（约 \(hours) 小时 \(mins) 分钟后）。"
+                                let diff = rDate.timeIntervalSince(now)
+                                if diff <= 0 {
+                                    desc = "已使用 \(usedPct)% 5小时额度，本周期即将重置。"
+                                } else {
+                                    let hours = Int(diff) / 3600
+                                    let mins = (Int(diff) % 3600) / 60
+                                    desc = "已使用 \(usedPct)% 5小时额度，将在 \(timeStr) 完全刷新（约 \(hours) 小时 \(mins) 分钟后）。"
+                                }
                             } else {
                                 timeStr = ""
                                 desc = usedPct == 0
@@ -178,10 +182,14 @@ final class ZhipuService {
                             let desc: String
                             if let rDate = resetDate {
                                 timeStr = dateTimeFormatter.string(from: rDate)
-                                let diff = max(0, rDate.timeIntervalSince(now))
-                                let days = Int(diff) / 86400
-                                let hours = (Int(diff) % 86400) / 3600
-                                desc = "已使用 \(usedPct)% 周额度，将在 \(timeStr) 完全刷新（约 \(days) 天 \(hours) 小时后）。"
+                                let diff = rDate.timeIntervalSince(now)
+                                if diff <= 0 {
+                                    desc = "已使用 \(usedPct)% 周额度，本周期即将重置。"
+                                } else {
+                                    let days = Int(diff) / 86400
+                                    let hours = (Int(diff) % 86400) / 3600
+                                    desc = "已使用 \(usedPct)% 周额度，将在 \(timeStr) 完全刷新（约 \(days) 天 \(hours) 小时后）。"
+                                }
                             } else {
                                 timeStr = ""
                                 desc = usedPct == 0
