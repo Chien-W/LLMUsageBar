@@ -60,7 +60,7 @@ final class AppState: ObservableObject {
             let now = Date()
             let defaultGoogleAccount = Account(
                 name: "Google AI Pro",
-                email: "javier.wu.edu@gmail.com",
+                email: "",
                 provider: .google,
                 apiKey: "",
                 isEnabled: true,
@@ -232,9 +232,6 @@ final class AppState: ObservableObject {
                     accIdx = matchIdx
                 } else if let emptyPlaceholderIdx = accounts.firstIndex(where: { $0.provider == .google && $0.apiKey.isEmpty && $0.email.isEmpty && !syncedGoogleAccountIds.contains($0.id) }) {
                     accIdx = emptyPlaceholderIdx
-                } else if uEmail.isEmpty,
-                          let firstIdeIdx = accounts.firstIndex(where: { $0.provider == .google && $0.apiKey.isEmpty && !syncedGoogleAccountIds.contains($0.id) }) {
-                    accIdx = firstIdeIdx
                 } else {
                     let newAcc = Account(
                         name: buildGoogleDisplayName(tier: live.userTier, t3DisplayName: live.t3DisplayName),
@@ -268,6 +265,28 @@ final class AppState: ObservableObject {
                 
                 accountConnectionOverride[accounts[accIdx].id] = (true, live.sourceLabel)
                 accounts[accIdx].modelGroups = buildModelGroups(from: live, now: now)
+            }
+            
+            // 清理因历史匿名响应误绑或默认占位留下的失效重复离线卡片
+            let syncedHints = Set(
+                accounts
+                    .filter { syncedGoogleAccountIds.contains($0.id) }
+                    .compactMap { $0.sourceHint }
+            )
+            accounts.removeAll { acc in
+                guard acc.provider == .google,
+                      acc.apiKey.isEmpty,
+                      !syncedGoogleAccountIds.contains(acc.id),
+                      !syncedGoogleAccountIds.isEmpty else {
+                    return false
+                }
+                if acc.email.lowercased() == "javier.wu.edu@gmail.com" {
+                    return true
+                }
+                if let hint = acc.sourceHint, !hint.isEmpty, syncedHints.contains(hint) {
+                    return true
+                }
+                return false
             }
             
             // 标记未能同步到的本地免 Key Google 账号为离线状态

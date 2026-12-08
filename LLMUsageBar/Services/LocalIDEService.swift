@@ -133,11 +133,26 @@ final class LocalIDEService: @unchecked Sendable {
                     res.t3ProfilePath = normPath
                     res.t3DisplayName = t3Name
                     res.sourceLabel = t3Name.map { "T3 · \($0)" } ?? "T3 ACP 直连"
+                    if (res.userEmail ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                       let p = normPath,
+                       let fallbackEmail = loadCachedEmail(forProfilePath: p) {
+                        res = LiveQuotaResult(
+                            groups: res.groups,
+                            port: res.port,
+                            csrfToken: res.csrfToken,
+                            userEmail: fallbackEmail,
+                            userTier: res.userTier,
+                            sourceLabel: res.sourceLabel,
+                            t3DisplayName: res.t3DisplayName,
+                            t3ProfilePath: res.t3ProfilePath
+                        )
+                    }
+                    guard let resolvedEmail = res.userEmail, !resolvedEmail.isEmpty else {
+                        continue
+                    }
                     if let p = normPath {
                         queriedProfiles.insert(p)
-                        if let e = res.userEmail, !e.isEmpty {
-                            saveCachedEmail(e, forProfilePath: p)
-                        }
+                        saveCachedEmail(resolvedEmail, forProfilePath: p)
                     }
                     mergeQuotaResult(res, into: &collected, emailToIndex: &emailToIndex)
                     break
@@ -353,14 +368,14 @@ final class LocalIDEService: @unchecked Sendable {
                 groups.append(LiveQuotaGroup(displayName: displayName, description: gDesc, buckets: buckets))
             }
             
-            let (uEmail, uTier) = await fetchUserInfo(scheme: scheme, port: port, csrfToken: csrfToken)
+            let (uEmail, uTier) = await fetchUserInfo(scheme: scheme, port: port, csrfToken: csrfToken, useProbeSession: useProbeSession)
             return LiveQuotaResult(groups: groups, port: port, csrfToken: csrfToken, userEmail: uEmail, userTier: uTier)
         } catch {
             return nil
         }
     }
     
-    private func fetchUserInfo(scheme: String, port: Int, csrfToken: String) async -> (String?, String?) {
+    private func fetchUserInfo(scheme: String, port: Int, csrfToken: String, useProbeSession: Bool = false) async -> (String?, String?) {
         guard let url = URL(string: "\(scheme)://127.0.0.1:\(port)/exa.language_server_pb.LanguageServerService/GetUserStatus") else {
             return (nil, nil)
         }
@@ -371,9 +386,10 @@ final class LocalIDEService: @unchecked Sendable {
             req.setValue(csrfToken, forHTTPHeaderField: "x-codeium-csrf-token")
         }
         req.httpBody = "{}".data(using: .utf8)
+        let activeSession = useProbeSession ? probeSession : session
         
         do {
-            let (data, response) = try await session.data(for: req)
+            let (data, response) = try await activeSession.data(for: req)
             guard let httpResp = response as? HTTPURLResponse, httpResp.statusCode == 200 else { return (nil, nil) }
             guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let uStatus = json["userStatus"] as? [String: Any] else { return (nil, nil) }
