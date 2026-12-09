@@ -66,7 +66,7 @@ final class ConfigManager {
     var panelHeight: Double {
         get {
             let v = defaults.double(forKey: kPanelHeight)
-            return v > 0 ? max(400, min(1100, v)) : 550
+            return v > 0 ? max(280, min(1100, v)) : 550
         }
         set { defaults.set(newValue, forKey: kPanelHeight) }
     }

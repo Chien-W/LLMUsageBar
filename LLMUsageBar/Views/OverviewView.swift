@@ -57,46 +57,17 @@ struct OverviewView: View {
                 .gesture(dragGesture(for: acc))
             }
             
-            // 底部实时校准状态栏
-            HStack {
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(state.isIdeConnected ? Color(red: 0.20, green: 0.82, blue: 0.40) : Color.orange)
-                        .frame(width: 6, height: 6)
-                    Text(state.ideConnectionStatusText)
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundColor(Color(NSColor.secondaryLabelColor))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-                
-                Spacer()
-                
-                if state.accounts.count > 1 {
-                    Text("可拖拽调序")
+            // 提示可拖拽调序（当多于1个账号时展示轻量提示）
+            if state.accounts.count > 1 {
+                HStack {
+                    Spacer()
+                    Text("按住账号卡片可上下拖拽调整顺序")
                         .font(.system(size: 9.5))
                         .foregroundColor(Color(NSColor.tertiaryLabelColor))
+                    Spacer()
                 }
-                
-                Button(action: {
-                    Task {
-                        await state.refreshAll()
-                    }
-                }) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.clockwise")
-                            .rotationEffect(.degrees(state.isRefreshing ? 360 : 0))
-                            .animation(state.isRefreshing ? Animation.linear(duration: 1).repeatForever(autoreverses: false) : .default, value: state.isRefreshing)
-                        Text(state.isRefreshing ? "核对中..." : "立即刷新")
-                    }
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundColor(Color.accentColor)
-                }
-                .buttonStyle(.plain)
-                .disabled(state.isRefreshing)
+                .padding(.top, 2)
             }
-            .padding(.top, 4)
-            .padding(.horizontal, 2)
         }
         .animation(.spring(response: 0.26, dampingFraction: 0.84), value: state.accounts.map(\.id))
         .coordinateSpace(name: "overviewStack")

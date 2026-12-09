@@ -4,6 +4,36 @@ import SwiftUI
 final class FloatingPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+    
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        var rect = frameRect
+        let targetScreen = screen ?? self.screen ?? NSScreen.main
+        if let visible = targetScreen?.visibleFrame {
+            // 始终保证窗口顶部不被系统菜单栏遮挡
+            if rect.maxY > visible.maxY {
+                rect.origin.y = visible.maxY - rect.height
+            }
+            // 防止窗口被拖出屏幕导致找不到抓手
+            if rect.maxY < visible.minY + 60 {
+                rect.origin.y = visible.minY + 60 - rect.height
+            }
+            if rect.maxX < visible.minX + 80 {
+                rect.origin.x = visible.minX + 80 - rect.width
+            }
+            if rect.minX > visible.maxX - 80 {
+                rect.origin.x = visible.maxX - 80
+            }
+        }
+        return rect
+    }
+    
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown, event.modifierFlags.contains(.option) {
+            performDrag(with: event)
+            return
+        }
+        super.sendEvent(event)
+    }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
@@ -106,7 +136,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         p.hidesOnDeactivate = false
         p.isMovable = true
         p.isMovableByWindowBackground = false
-        p.minSize = NSSize(width: 340, height: 400)
+        p.minSize = NSSize(width: 340, height: 280)
         p.maxSize = NSSize(width: 720, height: 1100)
         p.delegate = self
         
@@ -133,6 +163,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if screenFrame != .zero {
             x = max(screenFrame.minX + 8, min(x, screenFrame.maxX - panelSize.width - 8))
             y = max(screenFrame.minY + 8, y)
+            y = min(y, screenFrame.maxY - panelSize.height)
         }
         
         isProgrammaticMove = true
@@ -173,6 +204,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func showPopover() {
         guard let panel = panel else { return }
         if !hasCustomPanelPosition {
+            let targetSize = NSSize(width: ConfigManager.shared.panelWidth, height: ConfigManager.shared.panelHeight)
+            isProgrammaticMove = true
+            panel.setContentSize(targetSize)
+            isProgrammaticMove = false
             positionPanelUnderStatusItem()
         }
         panel.makeKeyAndOrderFront(nil)
@@ -227,7 +262,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     panel.setFrame(currentFrame, display: true)
                     panel.level = .floating
                 } else {
-                    panel.minSize = NSSize(width: 340, height: 400)
+                    panel.minSize = NSSize(width: 340, height: 280)
                     panel.maxSize = NSSize(width: 720, height: 1100)
                     if !panel.styleMask.contains(.resizable) {
                         panel.styleMask.insert(.resizable)
@@ -280,7 +315,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     
     func windowDidResize(_ notification: Notification) {
         guard !isProgrammaticMove, (notification.object as? NSWindow) === panel else { return }
-        guard let size = panel?.frame.size, size.width >= 340, size.height >= 400 else { return }
+        guard let size = panel?.frame.size, size.width >= 340, size.height >= 280 else { return }
         ConfigManager.shared.panelWidth = Double(size.width)
         ConfigManager.shared.panelHeight = Double(size.height)
     }
@@ -292,12 +327,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menu.addItem(NSMenuItem(title: "立即刷新全部", action: #selector(triggerRefresh), keyEquivalent: "r"))
         menu.addItem(NSMenuItem(title: "添加新账号...", action: #selector(openAddAccount), keyEquivalent: "n"))
         menu.addItem(NSMenuItem(title: "管理账号与设置...", action: #selector(openAccountsTab), keyEquivalent: ","))
+        menu.addItem(NSMenuItem(title: "重置窗口位置与大小", action: #selector(resetWindowLayout), keyEquivalent: ""))
         menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: "退出", action: #selector(terminateApp), keyEquivalent: "q"))
         
         statusItem?.menu = menu
         statusItem?.button?.performClick(nil)
         statusItem?.menu = nil
+    }
+    
+    @objc private func resetWindowLayout() {
+        Task { @MainActor in
+            ConfigManager.shared.panelWidth = 380
+            ConfigManager.shared.panelHeight = 550
+            self.hasCustomPanelPosition = false
+            if let panel = self.panel {
+                self.isProgrammaticMove = true
+                if AppState.shared.isPinned {
+                    panel.minSize = NSSize(width: 380, height: 550)
+                    panel.maxSize = NSSize(width: 380, height: 550)
+                }
+                panel.setContentSize(NSSize(width: 380, height: 550))
+                self.positionPanelUnderStatusItem()
+                self.isProgrammaticMove = false
+                if !panel.isVisible {
+                    self.showPopover()
+                } else {
+                    panel.makeKeyAndOrderFront(nil)
+                    NSApp.activate(ignoringOtherApps: true)
+                }
+            }
+        }
     }
     
     @objc private func triggerRefresh() {

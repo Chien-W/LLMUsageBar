@@ -200,7 +200,7 @@ final class EdgeResizeOverlayNSView: NSView {
         
         let minW = max(340, win.minSize.width)
         let maxW = min(720, win.maxSize.width > 0 ? win.maxSize.width : 720)
-        let minH = max(400, win.minSize.height)
+        let minH = max(280, win.minSize.height)
         let maxH = min(1100, win.maxSize.height > 0 ? win.maxSize.height : 1100)
         
         var newFrame = initialFrame
@@ -218,7 +218,8 @@ final class EdgeResizeOverlayNSView: NSView {
         
         switch activeEdge {
         case .top, .topLeft, .topRight:
-            newFrame.size.height = max(minH, min(maxH, initialFrame.height + dy))
+            let maxVisibleH = (win.screen?.visibleFrame.maxY ?? .greatestFiniteMagnitude) - initialFrame.origin.y
+            newFrame.size.height = max(minH, min(min(maxH, maxVisibleH), initialFrame.height + dy))
         case .bottom, .bottomLeft, .bottomRight:
             let h = max(minH, min(maxH, initialFrame.height - dy))
             newFrame.origin.y = initialFrame.maxY - h
@@ -246,11 +247,13 @@ struct MenuBarView: View {
     
     var body: some View {
         VStack(spacing: 0) {
-            // 顶部导航栏
+            // 顶部导航栏（整块空白区域均可拖拽移动窗口）
             headerView
                 .padding(.horizontal, 14)
                 .padding(.top, 12)
                 .padding(.bottom, 8)
+                .background(WindowDragHandleView())
+                .fixedSize(horizontal: false, vertical: true)
             
             Divider()
                 .opacity(isDark ? 0.25 : 0.5)
@@ -271,8 +274,19 @@ struct MenuBarView: View {
                 }
                 .padding(14)
             }
+            
+            Divider()
+                .opacity(isDark ? 0.25 : 0.5)
+            
+            // 底部常驻状态与拖拽栏（支持从底部任意空白处拖拽移动窗口）
+            footerView
+                .padding(.leading, 14)
+                .padding(.trailing, state.isPinned ? 14 : 22)
+                .padding(.vertical, 8)
+                .background(WindowDragHandleView())
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .frame(minWidth: 340, maxWidth: .infinity, minHeight: 400, maxHeight: .infinity)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(NSColor.windowBackgroundColor))
         .clipShape(RoundedRectangle(cornerRadius: 12))
         .overlay(
@@ -299,6 +313,44 @@ struct MenuBarView: View {
             .offset(x: 2, y: 2)
             .frame(width: 18, height: 18)
             .allowsHitTesting(false)
+    }
+    
+    private var footerView: some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(state.isIdeConnected ? Color(red: 0.20, green: 0.82, blue: 0.40) : Color.orange)
+                .frame(width: 6, height: 6)
+            Text(state.ideConnectionStatusText)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundColor(Color(NSColor.secondaryLabelColor))
+                .lineLimit(1)
+                .truncationMode(.tail)
+            
+            Spacer(minLength: 4)
+            
+            Text("上下栏可拖动")
+                .font(.system(size: 9.5))
+                .foregroundColor(Color(NSColor.tertiaryLabelColor))
+            
+            Button(action: {
+                Task {
+                    await state.refreshAll()
+                }
+            }) {
+                HStack(spacing: 3) {
+                    Image(systemName: "arrow.clockwise")
+                        .rotationEffect(.degrees(state.isRefreshing ? 360 : 0))
+                        .animation(state.isRefreshing ? Animation.linear(duration: 1).repeatForever(autoreverses: false) : .default, value: state.isRefreshing)
+                    Text(state.isRefreshing ? "核对中..." : "刷新")
+                }
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundColor(Color.accentColor)
+            }
+            .buttonStyle(.plain)
+            .disabled(state.isRefreshing)
+        }
+        .contentShape(Rectangle())
+        .help("按住顶部栏、底部栏或 Option(⌥)+左键任意位置均可拖动窗口")
     }
     
     private var headerView: some View {
