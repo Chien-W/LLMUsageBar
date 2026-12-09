@@ -131,6 +131,7 @@ final class CodexService: @unchecked Sendable {
                 let lock = NSLock()
                 var buffer = Data()
                 var rateLimitsResult: [String: Any]? = nil
+                var rateLimitsErrored = false
                 var accountResult: [String: Any]? = nil
                 var usageResult: [String: Any]? = nil
                 var allReady = false
@@ -157,13 +158,17 @@ final class CodexService: @unchecked Sendable {
                             if id == 2 {
                                 accountResult = json["result"] as? [String: Any]
                             } else if id == 3 {
-                                rateLimitsResult = json["result"] as? [String: Any]
+                                if let res = json["result"] as? [String: Any] {
+                                    rateLimitsResult = res
+                                } else if json["error"] != nil {
+                                    rateLimitsErrored = true
+                                }
                             } else if id == 4 {
                                 usageResult = json["result"] as? [String: Any]
                             }
                         }
                     }
-                    if rateLimitsResult != nil && accountResult != nil {
+                    if (rateLimitsResult != nil || rateLimitsErrored) && accountResult != nil {
                         coreSem.signal()
                         if usageResult != nil && !allReady {
                             allReady = true
@@ -192,7 +197,7 @@ final class CodexService: @unchecked Sendable {
                 inPipe.fileHandleForWriting.write(usageJson.data(using: .utf8) ?? Data())
                 
                 // 非阻塞限时等待，绝不让 availableData 卡死子进程
-                _ = coreSem.wait(timeout: .now() + 4.5)
+                _ = coreSem.wait(timeout: .now() + 9.0)
                 lock.lock()
                 let hasCore = (rateLimitsResult != nil && accountResult != nil)
                 let alreadyAll = allReady
@@ -218,7 +223,9 @@ final class CodexService: @unchecked Sendable {
                 let finalUsage = usageResult
                 lock.unlock()
                 
-                guard finalRateLimits != nil || finalAccount != nil else {
+                // 必须真实拿到 rateLimits，禁止在仅拿到 account/read 时兜底伪造 100% 满额！
+                guard let rl = finalRateLimits,
+                      let rates = rl["rateLimits"] as? [String: Any] else {
                     continuation.resume(returning: nil)
                     return
                 }
@@ -235,7 +242,7 @@ final class CodexService: @unchecked Sendable {
                     email = cached.email ?? ""
                 }
                 
-                var ordinaryAllowed = true
+                let ordinaryAllowed = (rl["ordinaryUsageAllowed"] as? Bool) ?? true
                 var primaryUsed = 0
                 var primaryRemaining = 100
                 var primaryResetDate: Date? = nil
@@ -247,35 +254,37 @@ final class CodexService: @unchecked Sendable {
                 var secDurationMins: Int? = nil
                 var availableResetCredits = 0
                 
-                if let rl = finalRateLimits {
-                    ordinaryAllowed = (rl["ordinaryUsageAllowed"] as? Bool) ?? true
-                    if let resetObj = rl["rateLimitResetCredits"] as? [String: Any],
-                       let count = (resetObj["availableCount"] as? NSNumber)?.intValue {
-                        availableResetCredits = count
+                if let resetObj = rl["rateLimitResetCredits"] as? [String: Any],
+                   let count = (resetObj["availableCount"] as? NSNumber)?.intValue {
+                    availableResetCredits = count
+                }
+                
+                let limitReachedType = rates["rateLimitReachedType"] as? String
+                let primaryObj = rates["primary"] as? [String: Any]
+                if primaryObj == nil && ordinaryAllowed && limitReachedType != "rate_limit_reached" {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                
+                if let p = primaryObj {
+                    primaryUsed = (p["usedPercent"] as? NSNumber)?.intValue ?? 0
+                    primaryRemaining = max(0, min(100, 100 - primaryUsed))
+                    primaryDurationMins = (p["windowDurationMins"] as? NSNumber)?.intValue
+                    if let resetsAt = (p["resetsAt"] as? NSNumber)?.doubleValue {
+                        primaryResetDate = Date(timeIntervalSince1970: resetsAt)
                     }
-                    if let rates = rl["rateLimits"] as? [String: Any] {
-                        let limitReachedType = rates["rateLimitReachedType"] as? String
-                        if let p = rates["primary"] as? [String: Any] {
-                            primaryUsed = (p["usedPercent"] as? NSNumber)?.intValue ?? 0
-                            primaryRemaining = max(0, min(100, 100 - primaryUsed))
-                            primaryDurationMins = (p["windowDurationMins"] as? NSNumber)?.intValue
-                            if let resetsAt = (p["resetsAt"] as? NSNumber)?.doubleValue {
-                                primaryResetDate = Date(timeIntervalSince1970: resetsAt)
-                            }
-                        }
-                        // 如果后端标记达到限额或禁止普通调用，剩余额度即为 0%
-                        if limitReachedType == "rate_limit_reached" || !ordinaryAllowed {
-                            primaryRemaining = 0
-                        }
-                        if let s = rates["secondary"] as? [String: Any] {
-                            let sUsed = (s["usedPercent"] as? NSNumber)?.intValue ?? 0
-                            secUsed = sUsed
-                            secRemaining = max(0, min(100, 100 - sUsed))
-                            secDurationMins = (s["windowDurationMins"] as? NSNumber)?.intValue
-                            if let sResetsAt = (s["resetsAt"] as? NSNumber)?.doubleValue {
-                                secResetDate = Date(timeIntervalSince1970: sResetsAt)
-                            }
-                        }
+                }
+                // 如果后端标记达到限额或禁止普通调用，剩余额度即为 0%
+                if limitReachedType == "rate_limit_reached" || !ordinaryAllowed {
+                    primaryRemaining = 0
+                }
+                if let s = rates["secondary"] as? [String: Any] {
+                    let sUsed = (s["usedPercent"] as? NSNumber)?.intValue ?? 0
+                    secUsed = sUsed
+                    secRemaining = max(0, min(100, 100 - sUsed))
+                    secDurationMins = (s["windowDurationMins"] as? NSNumber)?.intValue
+                    if let sResetsAt = (s["resetsAt"] as? NSNumber)?.doubleValue {
+                        secResetDate = Date(timeIntervalSince1970: sResetsAt)
                     }
                 }
                 
