@@ -87,10 +87,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     
     private func setupFloatingPanel() {
-        let contentRect = NSRect(x: 0, y: 0, width: 380, height: 550)
+        let initialWidth = ConfigManager.shared.panelWidth
+        let initialHeight = ConfigManager.shared.panelHeight
+        let initialSize = NSSize(width: initialWidth, height: initialHeight)
+        let contentRect = NSRect(origin: .zero, size: initialSize)
         let p = FloatingPanel(
             contentRect: contentRect,
-            styleMask: [.borderless, .nonactivatingPanel],
+            styleMask: [.borderless, .nonactivatingPanel, .resizable],
             backing: .buffered,
             defer: false
         )
@@ -103,13 +106,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         p.hidesOnDeactivate = false
         p.isMovable = true
         p.isMovableByWindowBackground = false
+        p.minSize = NSSize(width: 340, height: 400)
+        p.maxSize = NSSize(width: 720, height: 1100)
         p.delegate = self
         
         let hostingController = NSHostingController(rootView: MenuBarView())
+        hostingController.sizingOptions = []
         hostingController.view.wantsLayer = true
         hostingController.view.layer?.backgroundColor = NSColor.clear.cgColor
         p.contentViewController = hostingController
-        p.setContentSize(NSSize(width: 380, height: 550))
+        p.setContentSize(initialSize)
         self.panel = p
     }
     
@@ -175,6 +181,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         
         Task { @MainActor in
             AppState.shared.isPopoverVisible = true
+            AppState.shared.setupRealtimeTimer()
             AppState.shared.startLiveTelemetryPolling()
             if !AppState.shared.isPinned {
                 self.startEventMonitor()
@@ -200,6 +207,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self.hasCustomPanelPosition = false
             }
             AppState.shared.isPopoverVisible = false
+            AppState.shared.setupRealtimeTimer()
             AppState.shared.stopLiveTelemetryPolling()
         }
     }
@@ -207,11 +215,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func updatePinnedAppearance() {
         Task { @MainActor in
             let pinned = AppState.shared.isPinned
+            if let panel = self.panel {
+                let currentFrame = panel.frame
+                self.isProgrammaticMove = true
+                if pinned {
+                    panel.minSize = currentFrame.size
+                    panel.maxSize = currentFrame.size
+                    if panel.styleMask.contains(.resizable) {
+                        panel.styleMask.remove(.resizable)
+                    }
+                    panel.setFrame(currentFrame, display: true)
+                    panel.level = .floating
+                } else {
+                    panel.minSize = NSSize(width: 340, height: 400)
+                    panel.maxSize = NSSize(width: 720, height: 1100)
+                    if !panel.styleMask.contains(.resizable) {
+                        panel.styleMask.insert(.resizable)
+                    }
+                    panel.setFrame(currentFrame, display: true)
+                }
+                self.isProgrammaticMove = false
+            }
+            
             if pinned {
                 self.stopEventMonitor()
-                self.panel?.level = .floating
             } else if self.panel?.isVisible == true {
                 self.startEventMonitor()
+            }
+            
+            AppState.shared.setupRealtimeTimer()
+            if pinned {
+                await AppState.shared.refreshIfStale(minAge: 3)
             }
         }
     }
@@ -242,6 +276,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func windowDidMove(_ notification: Notification) {
         guard !isProgrammaticMove, (notification.object as? NSWindow) === panel else { return }
         hasCustomPanelPosition = true
+    }
+    
+    func windowDidResize(_ notification: Notification) {
+        guard !isProgrammaticMove, (notification.object as? NSWindow) === panel else { return }
+        guard let size = panel?.frame.size, size.width >= 340, size.height >= 400 else { return }
+        ConfigManager.shared.panelWidth = Double(size.width)
+        ConfigManager.shared.panelHeight = Double(size.height)
     }
     
     private func showContextMenu() {

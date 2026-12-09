@@ -16,6 +16,50 @@ final class DraggableHeaderNSView: NSView {
     }
 }
 
+/// 右下角拖拽调节窗口大小的原生视图（固定锁定状态下自动隐藏并禁用）
+struct WindowResizeGripView: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        ResizeGripNSView()
+    }
+    func updateNSView(_ nsView: NSView, context: Context) {}
+}
+
+final class ResizeGripNSView: NSView {
+    private var initialMouseLocation: NSPoint = .zero
+    private var initialFrame: NSRect = .zero
+    
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .crosshair)
+    }
+    
+    override func mouseDown(with event: NSEvent) {
+        guard let win = window else { return }
+        initialMouseLocation = NSEvent.mouseLocation
+        initialFrame = win.frame
+    }
+    
+    override func mouseDragged(with event: NSEvent) {
+        guard let win = window, initialFrame != .zero else { return }
+        let current = NSEvent.mouseLocation
+        let dx = current.x - initialMouseLocation.x
+        let dy = current.y - initialMouseLocation.y
+        
+        let minW = max(340, win.minSize.width)
+        let maxW = min(720, win.maxSize.width > 0 ? win.maxSize.width : 720)
+        let minH = max(400, win.minSize.height)
+        let maxH = min(1100, win.maxSize.height > 0 ? win.maxSize.height : 1100)
+        
+        let newWidth = max(minW, min(maxW, initialFrame.width + dx))
+        let newHeight = max(minH, min(maxH, initialFrame.height - dy))
+        let newY = initialFrame.maxY - newHeight
+        
+        let newFrame = NSRect(x: initialFrame.minX, y: newY, width: newWidth, height: newHeight)
+        win.setFrame(newFrame, display: true)
+        ConfigManager.shared.panelWidth = Double(newWidth)
+        ConfigManager.shared.panelHeight = Double(newHeight)
+    }
+}
+
 struct MenuBarView: View {
     @ObservedObject var state = AppState.shared
     @Environment(\.colorScheme) var colorScheme
@@ -50,13 +94,32 @@ struct MenuBarView: View {
                 .padding(14)
             }
         }
-        .frame(width: 380, height: 550)
+        .frame(minWidth: 340, maxWidth: .infinity, minHeight: 400, maxHeight: .infinity)
         .background(Color(NSColor.windowBackgroundColor))
         .clipShape(RoundedRectangle(cornerRadius: 12))
         .overlay(
             RoundedRectangle(cornerRadius: 12)
                 .stroke(isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.12), lineWidth: 1)
         )
+        .overlay(alignment: .bottomTrailing) {
+            if !state.isPinned {
+                resizeCornerHandle
+            }
+        }
+    }
+    
+    private var resizeCornerHandle: some View {
+        ZStack {
+            Image(systemName: "line.3.horizontal")
+                .font(.system(size: 8.5, weight: .semibold))
+                .rotationEffect(.degrees(-45))
+                .foregroundColor(Color(NSColor.tertiaryLabelColor))
+                .offset(x: 2, y: 2)
+            WindowResizeGripView()
+        }
+        .frame(width: 20, height: 20)
+        .contentShape(Rectangle())
+        .help("拖拽右下角或窗口边缘调整大小（锁定后不可缩放）")
     }
     
     private var headerView: some View {
@@ -78,7 +141,7 @@ struct MenuBarView: View {
                         )
                 }
                 .buttonStyle(.plain)
-                .help(state.isPinned ? "已固定窗口（点击取消固定）" : "固定窗口在屏幕最前（可拖动顶部标题栏移动）")
+                .help(state.isPinned ? "已锁定窗口与尺寸（点击解锁）" : "锁定窗口（不自动关闭且锁定大小）")
                 
                 HStack(spacing: 5) {
                     Image(systemName: "gauge.with.needle.fill")

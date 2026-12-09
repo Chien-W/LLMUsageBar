@@ -8,6 +8,8 @@ final class ConfigManager {
     private let kAccounts = "kLLM_Accounts_V3"
     private let kRefreshInterval = "kLLM_RefreshInterval"
     private let kStatusDisplayMode = "kLLM_StatusDisplayMode_V2"
+    private let kPanelWidth = "kLLM_PanelWidth_V1"
+    private let kPanelHeight = "kLLM_PanelHeight_V1"
     
     enum StatusDisplayMode: String, CaseIterable, Identifiable {
         case dualTelemetry = "双行速率 (Token+网络)"
@@ -51,5 +53,21 @@ final class ConfigManager {
             return mode
         }
         set { defaults.set(newValue.rawValue, forKey: kStatusDisplayMode) }
+    }
+    
+    var panelWidth: Double {
+        get {
+            let v = defaults.double(forKey: kPanelWidth)
+            return v > 0 ? max(340, min(720, v)) : 380
+        }
+        set { defaults.set(newValue, forKey: kPanelWidth) }
+    }
+    
+    var panelHeight: Double {
+        get {
+            let v = defaults.double(forKey: kPanelHeight)
+            return v > 0 ? max(400, min(1100, v)) : 550
+        }
+        set { defaults.set(newValue, forKey: kPanelHeight) }
     }
 }

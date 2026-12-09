@@ -138,12 +138,16 @@ final class AppState: ObservableObject {
     
     func setupRealtimeTimer() {
         timerCancellable?.cancel()
-        let interval = max(30, refreshInterval)
+        // 面板固定或展开显示时，每 15 秒实时拉取一次最新配额；收起隐藏时按设置间隔后台刷新
+        let interval: TimeInterval = (isPinned || isPopoverVisible) ? 15 : max(30, refreshInterval)
         timerCancellable = Timer.publish(every: interval, on: .main, in: .common)
             .autoconnect()
             .sink { [weak self] _ in
                 Task { [weak self] in
-                    await self?.fetchRealtimeQuota()
+                    guard let self = self, !self.isRefreshing else { return }
+                    self.isRefreshing = true
+                    await self.fetchRealtimeQuota()
+                    self.isRefreshing = false
                 }
             }
     }

@@ -468,10 +468,11 @@ final class LocalIDEService: @unchecked Sendable {
         if isClaudeGroup {
             if isWeekly {
                 if hitWeekly || pct <= 0 {
-                    let timeStr = days > 0 ? "\(days) 天 \(hours) 小时" : "\(hours) 小时"
-                    return "You have hit your weekly limit, it \(timeStr). If on a supported paid plan you can use AI credits in the interim or upgrade to a higher tier.后刷新"
+                    let timeStr = days > 0 ? "\(days) 天 \(hours) 小时" : "\(hours) 小时 \(mins) 分钟"
+                    return "您已用尽周额度，将在 \(timeStr) 后完全刷新。支持的付费方案可使用 AI 积分。"
                 } else if hit5h {
-                    return "You have hit your 5-hour limit, so the weekly limit does not currently apply. Your 5-hour limit will refresh in \(hours) 小时, \(mins) 分钟."
+                    let timeStr = days > 0 ? "\(days) 天 \(hours) 小时" : "\(hours) 小时 \(mins) 分钟"
+                    return "5 小时限额已用尽（暂停中）；当前周额度剩余 \(pct)%，周周期将在 \(timeStr) 后重置。"
                 } else if pct >= 100 {
                     let timeStr = days > 0 ? "\(days) 天 \(hours) 小时" : "\(hours) 小时 \(mins) 分钟"
                     return "周额度满额（100% 可用），当前周期将在 \(timeStr) 后重置。"
@@ -482,7 +483,7 @@ final class LocalIDEService: @unchecked Sendable {
             } else {
                 // Claude 5-hour
                 if hit5h || pct <= 0 {
-                    return "You have hit your 5-hour limit, it will refresh in \(hours) 小时, \(mins) 分钟. If on a supported paid plan, you can use AI credits in the interim."
+                    return "5 小时限额已用尽，将在 \(hours) 小时 \(mins) 分钟后完全刷新。支持的付费方案可在此期间使用 AI 积分。"
                 } else if pct >= 100 {
                     return "5 小时限额满额（100% 可用），当前周期将在 \(hours) 小时 \(mins) 分钟后重置。"
                 } else {
@@ -495,6 +496,9 @@ final class LocalIDEService: @unchecked Sendable {
                 if pct <= 0 {
                     let timeStr = days > 0 ? "\(days) 天 \(hours) 小时" : "\(hours) 小时"
                     return "您已用尽周额度，将在 \(timeStr) 后完全刷新。"
+                } else if hit5h {
+                    let timeStr = days > 0 ? "\(days) 天 \(hours) 小时" : "\(hours) 小时 \(mins) 分钟"
+                    return "5 小时限额已用尽（暂停中）；当前周额度剩余 \(pct)%，周周期将在 \(timeStr) 后重置。"
                 } else if pct >= 100 {
                     let timeStr = days > 0 ? "\(days) 天 \(hours) 小时" : "\(hours) 小时 \(mins) 分钟"
                     return "周额度满额（100% 可用），当前周期将在 \(timeStr) 后重置。"
