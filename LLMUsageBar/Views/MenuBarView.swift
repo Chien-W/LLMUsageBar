@@ -16,30 +16,184 @@ final class DraggableHeaderNSView: NSView {
     }
 }
 
-/// 右下角拖拽调节窗口大小的原生视图（固定锁定状态下自动隐藏并禁用）
-struct WindowResizeGripView: NSViewRepresentable {
+/// 全边缘与四角拖拽缩放浮层（仅未锁定状态启用；自动匹配 macOS 原生缩放光标）
+struct WindowEdgeResizeOverlay: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView {
-        ResizeGripNSView()
+        EdgeResizeOverlayNSView()
     }
     func updateNSView(_ nsView: NSView, context: Context) {}
 }
 
-final class ResizeGripNSView: NSView {
+final class EdgeResizeOverlayNSView: NSView {
+    enum ResizeEdge {
+        case none
+        case left, right, top, bottom
+        case topLeft, topRight, bottomLeft, bottomRight
+    }
+    
+    private static let nwseCursor: NSCursor = {
+        let path = "/System/Library/Frameworks/ApplicationServices.framework/Versions/A/Frameworks/HIServices.framework/Versions/A/Resources/cursors/resizenorthwestsoutheast/cursor.pdf"
+        if let img = NSImage(contentsOfFile: path) {
+            return NSCursor(image: img, hotSpot: NSPoint(x: 11, y: 11))
+        }
+        return .crosshair
+    }()
+    
+    private static let neswCursor: NSCursor = {
+        let path = "/System/Library/Frameworks/ApplicationServices.framework/Versions/A/Frameworks/HIServices.framework/Versions/A/Resources/cursors/resizenortheastsouthwest/cursor.pdf"
+        if let img = NSImage(contentsOfFile: path) {
+            return NSCursor(image: img, hotSpot: NSPoint(x: 11, y: 11))
+        }
+        return .crosshair
+    }()
+    
+    private var trackingArea: NSTrackingArea?
+    private var activeEdge: ResizeEdge = .none
+    private var isHoveringEdge: Bool = false
     private var initialMouseLocation: NSPoint = .zero
     private var initialFrame: NSRect = .zero
     
+    private let edgeThickness: CGFloat = 7.0
+    private let topEdgeThickness: CGFloat = 6.0
+    private let cornerExtent: CGFloat = 11.0
+    private let bottomRightCornerExtent: CGFloat = 18.0
+    
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil && isHoveringEdge {
+            isHoveringEdge = false
+            NSCursor.arrow.set()
+        }
+    }
+    
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        window?.acceptsMouseMovedEvents = true
+        window?.invalidateCursorRects(for: self)
+    }
+    
+    override func layout() {
+        super.layout()
+        window?.invalidateCursorRects(for: self)
+    }
+    
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let old = trackingArea {
+            removeTrackingArea(old)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .mouseEnteredAndExited, .cursorUpdate, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+    
+    private func edgeRegion(for pt: NSPoint) -> ResizeEdge {
+        let w = bounds.width
+        let h = bounds.height
+        guard w > 0, h > 0, bounds.contains(pt) else { return .none }
+        
+        if pt.x >= w - bottomRightCornerExtent && pt.y <= bottomRightCornerExtent {
+            return .bottomRight
+        }
+        if pt.x <= cornerExtent && pt.y <= cornerExtent {
+            return .bottomLeft
+        }
+        if pt.x >= w - cornerExtent && pt.y >= h - cornerExtent {
+            return .topRight
+        }
+        if pt.x <= cornerExtent && pt.y >= h - cornerExtent {
+            return .topLeft
+        }
+        
+        if pt.x <= edgeThickness { return .left }
+        if pt.x >= w - edgeThickness { return .right }
+        if pt.y <= edgeThickness { return .bottom }
+        if pt.y >= h - topEdgeThickness { return .top }
+        return .none
+    }
+    
+    private func cursor(for edge: ResizeEdge) -> NSCursor? {
+        switch edge {
+        case .left, .right: return .resizeLeftRight
+        case .top, .bottom: return .resizeUpDown
+        case .topLeft, .bottomRight: return Self.nwseCursor
+        case .topRight, .bottomLeft: return Self.neswCursor
+        case .none: return nil
+        }
+    }
+    
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let localPt = convert(point, from: superview)
+        return edgeRegion(for: localPt) != .none ? self : nil
+    }
+    
     override func resetCursorRects() {
-        addCursorRect(bounds, cursor: .crosshair)
+        let w = bounds.width
+        let h = bounds.height
+        guard w > bottomRightCornerExtent * 2, h > bottomRightCornerExtent * 2 else { return }
+        
+        addCursorRect(NSRect(x: 0, y: 0, width: cornerExtent, height: cornerExtent), cursor: Self.neswCursor)
+        addCursorRect(NSRect(x: w - bottomRightCornerExtent, y: 0, width: bottomRightCornerExtent, height: bottomRightCornerExtent), cursor: Self.nwseCursor)
+        addCursorRect(NSRect(x: 0, y: h - cornerExtent, width: cornerExtent, height: cornerExtent), cursor: Self.nwseCursor)
+        addCursorRect(NSRect(x: w - cornerExtent, y: h - cornerExtent, width: cornerExtent, height: cornerExtent), cursor: Self.neswCursor)
+        
+        addCursorRect(NSRect(x: 0, y: cornerExtent, width: edgeThickness, height: h - cornerExtent * 2), cursor: .resizeLeftRight)
+        addCursorRect(NSRect(x: w - edgeThickness, y: bottomRightCornerExtent, width: edgeThickness, height: h - cornerExtent - bottomRightCornerExtent), cursor: .resizeLeftRight)
+        addCursorRect(NSRect(x: cornerExtent, y: 0, width: w - cornerExtent - bottomRightCornerExtent, height: edgeThickness), cursor: .resizeUpDown)
+        addCursorRect(NSRect(x: cornerExtent, y: h - topEdgeThickness, width: w - cornerExtent * 2, height: topEdgeThickness), cursor: .resizeUpDown)
+    }
+    
+    override func cursorUpdate(with event: NSEvent) {
+        let localPt = convert(event.locationInWindow, from: nil)
+        if let cur = cursor(for: edgeRegion(for: localPt)) {
+            isHoveringEdge = true
+            cur.set()
+        } else {
+            if isHoveringEdge {
+                isHoveringEdge = false
+                NSCursor.arrow.set()
+            }
+            super.cursorUpdate(with: event)
+        }
+    }
+    
+    override func mouseMoved(with event: NSEvent) {
+        let localPt = convert(event.locationInWindow, from: nil)
+        if let cur = cursor(for: edgeRegion(for: localPt)) {
+            isHoveringEdge = true
+            cur.set()
+        } else if isHoveringEdge {
+            isHoveringEdge = false
+            NSCursor.arrow.set()
+        }
+    }
+    
+    override func mouseExited(with event: NSEvent) {
+        if activeEdge == .none && isHoveringEdge {
+            isHoveringEdge = false
+            NSCursor.arrow.set()
+        }
     }
     
     override func mouseDown(with event: NSEvent) {
         guard let win = window else { return }
+        let localPt = convert(event.locationInWindow, from: nil)
+        activeEdge = edgeRegion(for: localPt)
+        guard activeEdge != .none else { return }
         initialMouseLocation = NSEvent.mouseLocation
         initialFrame = win.frame
+        cursor(for: activeEdge)?.set()
     }
     
     override func mouseDragged(with event: NSEvent) {
-        guard let win = window, initialFrame != .zero else { return }
+        guard let win = window, activeEdge != .none, initialFrame != .zero else { return }
+        cursor(for: activeEdge)?.set()
+        
         let current = NSEvent.mouseLocation
         let dx = current.x - initialMouseLocation.x
         let dy = current.y - initialMouseLocation.y
@@ -49,14 +203,38 @@ final class ResizeGripNSView: NSView {
         let minH = max(400, win.minSize.height)
         let maxH = min(1100, win.maxSize.height > 0 ? win.maxSize.height : 1100)
         
-        let newWidth = max(minW, min(maxW, initialFrame.width + dx))
-        let newHeight = max(minH, min(maxH, initialFrame.height - dy))
-        let newY = initialFrame.maxY - newHeight
+        var newFrame = initialFrame
         
-        let newFrame = NSRect(x: initialFrame.minX, y: newY, width: newWidth, height: newHeight)
+        switch activeEdge {
+        case .right, .topRight, .bottomRight:
+            newFrame.size.width = max(minW, min(maxW, initialFrame.width + dx))
+        case .left, .topLeft, .bottomLeft:
+            let w = max(minW, min(maxW, initialFrame.width - dx))
+            newFrame.origin.x = initialFrame.maxX - w
+            newFrame.size.width = w
+        case .top, .bottom, .none:
+            break
+        }
+        
+        switch activeEdge {
+        case .top, .topLeft, .topRight:
+            newFrame.size.height = max(minH, min(maxH, initialFrame.height + dy))
+        case .bottom, .bottomLeft, .bottomRight:
+            let h = max(minH, min(maxH, initialFrame.height - dy))
+            newFrame.origin.y = initialFrame.maxY - h
+            newFrame.size.height = h
+        case .left, .right, .none:
+            break
+        }
+        
         win.setFrame(newFrame, display: true)
-        ConfigManager.shared.panelWidth = Double(newWidth)
-        ConfigManager.shared.panelHeight = Double(newHeight)
+        ConfigManager.shared.panelWidth = Double(newFrame.width)
+        ConfigManager.shared.panelHeight = Double(newFrame.height)
+    }
+    
+    override func mouseUp(with event: NSEvent) {
+        activeEdge = .none
+        window?.invalidateCursorRects(for: self)
     }
 }
 
@@ -106,20 +284,21 @@ struct MenuBarView: View {
                 resizeCornerHandle
             }
         }
+        .overlay {
+            if !state.isPinned {
+                WindowEdgeResizeOverlay()
+            }
+        }
     }
     
     private var resizeCornerHandle: some View {
-        ZStack {
-            Image(systemName: "line.3.horizontal")
-                .font(.system(size: 8.5, weight: .semibold))
-                .rotationEffect(.degrees(-45))
-                .foregroundColor(Color(NSColor.tertiaryLabelColor))
-                .offset(x: 2, y: 2)
-            WindowResizeGripView()
-        }
-        .frame(width: 20, height: 20)
-        .contentShape(Rectangle())
-        .help("拖拽右下角或窗口边缘调整大小（锁定后不可缩放）")
+        Image(systemName: "line.3.horizontal")
+            .font(.system(size: 8.5, weight: .semibold))
+            .rotationEffect(.degrees(-45))
+            .foregroundColor(Color(NSColor.tertiaryLabelColor))
+            .offset(x: 2, y: 2)
+            .frame(width: 18, height: 18)
+            .allowsHitTesting(false)
     }
     
     private var headerView: some View {
