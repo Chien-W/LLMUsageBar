@@ -3,6 +3,7 @@ import Foundation
 struct CodexQuotaResult {
     let email: String
     let planType: String
+    let accountId: String?
     let ordinaryUsageAllowed: Bool
     let primaryRemainingPct: Int
     let primaryUsedPct: Int
@@ -17,6 +18,17 @@ struct CodexQuotaResult {
     let availableResetCredits: Int
     let isConnected: Bool
     let message: String
+    var codexHomePath: String = ""
+    var t3DisplayName: String? = nil
+    var sourceLabel: String = "Codex 本地直连"
+}
+
+private struct CodexProfile {
+    let instanceId: String
+    let displayName: String?
+    let codexHomePath: String
+    let customEnv: [String: String]
+    let isDefault: Bool
 }
 
 final class CodexService: @unchecked Sendable {
@@ -62,9 +74,10 @@ final class CodexService: @unchecked Sendable {
         return FileManager.default.fileExists(atPath: authPath)
     }
     
-    /// 从本地 auth.json 快速读取缓存的邮箱与账号 ID
-    func readAuthJsonInfo() -> (email: String?, accountId: String?) {
-        let authPath = "\(NSHomeDirectory())/.codex/auth.json"
+    /// 从指定 CODEX_HOME 的 auth.json 快速读取缓存的邮箱与账号 ID
+    func readAuthJsonInfo(codexHome: String? = nil) -> (email: String?, accountId: String?) {
+        let baseDir = codexHome ?? "\(NSHomeDirectory())/.codex"
+        let authPath = "\(baseDir)/auth.json"
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: authPath)),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let tokens = json["tokens"] as? [String: Any] else {
@@ -93,11 +106,134 @@ final class CodexService: @unchecked Sendable {
         return (email, accountId)
     }
     
-    /// 与本地 codex app-server 建立 stdio JSON-RPC 通信，拉取真实额度
-    func fetchQuota() async -> CodexQuotaResult? {
-        guard let exe = findCodexExecutable() else {
-            return nil
+    private func canonicalPath(_ path: String) -> String {
+        let expanded = (path as NSString).expandingTildeInPath
+        return URL(fileURLWithPath: expanded).standardizedFileURL.resolvingSymlinksInPath().path
+    }
+    
+    /// 发现本机默认 ~/.codex 及 ~/.t3/userdata/settings.json 中纳管的全部 Codex 实例（如 Codex Team）
+    private func discoverCodexProfiles() -> [CodexProfile] {
+        var profiles: [CodexProfile] = []
+        var pathToIndex: [String: Int] = [:]
+        
+        let defaultHome = canonicalPath("\(NSHomeDirectory())/.codex")
+        if FileManager.default.fileExists(atPath: "\(defaultHome)/auth.json") {
+            pathToIndex[defaultHome] = 0
+            profiles.append(CodexProfile(
+                instanceId: "codex",
+                displayName: nil,
+                codexHomePath: defaultHome,
+                customEnv: [:],
+                isDefault: true
+            ))
         }
+        
+        let t3Userdata = "\(NSHomeDirectory())/.t3/userdata"
+        let settingsURL = URL(fileURLWithPath: "\(t3Userdata)/settings.json")
+        if let data = try? Data(contentsOf: settingsURL),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let instances = json["providerInstances"] as? [String: [String: Any]] {
+            let sortedKeys = instances.keys.sorted { a, b in
+                if a == "codex" { return true }
+                if b == "codex" { return false }
+                return a < b
+            }
+            for instanceId in sortedKeys {
+                guard let cfg = instances[instanceId],
+                      (cfg["driver"] as? String) == "codex",
+                      (cfg["enabled"] as? Bool ?? true) else {
+                    continue
+                }
+                var customEnv: [String: String] = [:]
+                if let envArr = cfg["environment"] as? [[String: Any]] {
+                    for entry in envArr {
+                        if let k = entry["name"] as? String, let v = entry["value"] as? String, !k.isEmpty {
+                            customEnv[k] = v
+                        }
+                    }
+                }
+                let rawHomePath = (cfg["config"] as? [String: Any])?["homePath"] as? String
+                    ?? customEnv["CODEX_HOME"]
+                let homePath = rawHomePath.map { canonicalPath($0) } ?? defaultHome
+                guard FileManager.default.fileExists(atPath: "\(homePath)/auth.json") else {
+                    continue
+                }
+                let rawName = (cfg["displayName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let displayName = (rawName?.isEmpty == false) ? rawName : nil
+                
+                if let existingIdx = pathToIndex[homePath] {
+                    let old = profiles[existingIdx]
+                    var mergedEnv = old.customEnv
+                    for (k, v) in customEnv { mergedEnv[k] = v }
+                    profiles[existingIdx] = CodexProfile(
+                        instanceId: old.instanceId,
+                        displayName: old.displayName ?? displayName,
+                        codexHomePath: homePath,
+                        customEnv: mergedEnv,
+                        isDefault: old.isDefault
+                    )
+                } else {
+                    pathToIndex[homePath] = profiles.count
+                    profiles.append(CodexProfile(
+                        instanceId: instanceId,
+                        displayName: displayName,
+                        codexHomePath: homePath,
+                        customEnv: customEnv,
+                        isDefault: false
+                    ))
+                }
+            }
+        }
+        
+        return profiles
+    }
+    
+    /// 并发拉取本机及 T3 中所有已登录 Codex 账号的实时配额
+    func fetchAllQuotas() async -> [CodexQuotaResult] {
+        guard let exe = findCodexExecutable() else {
+            return []
+        }
+        let profiles = discoverCodexProfiles()
+        if profiles.isEmpty {
+            if let single = await fetchQuota(executablePath: exe, profile: nil) {
+                return [single]
+            }
+            return []
+        }
+        
+        return await withTaskGroup(of: (Int, CodexQuotaResult?).self, returning: [CodexQuotaResult].self) { group in
+            for (idx, prof) in profiles.enumerated() {
+                group.addTask {
+                    let res = await self.fetchQuota(executablePath: exe, profile: prof)
+                    return (idx, res)
+                }
+            }
+            var indexed: [(Int, CodexQuotaResult)] = []
+            for await (idx, item) in group {
+                if let item = item {
+                    indexed.append((idx, item))
+                }
+            }
+            return indexed.sorted { $0.0 < $1.0 }.map(\.1)
+        }
+    }
+    
+    /// 兼容旧调用：拉取默认 Codex 配额
+    func fetchQuota() async -> CodexQuotaResult? {
+        guard let exe = findCodexExecutable() else { return nil }
+        return await fetchQuota(executablePath: exe, profile: nil)
+    }
+    
+    /// 与本地 codex app-server 建立 stdio JSON-RPC 通信，拉取指定 CODEX_HOME 的真实额度
+    private func fetchQuota(executablePath exe: String, profile: CodexProfile?) async -> CodexQuotaResult? {
+        let codexHome = profile?.codexHomePath ?? canonicalPath("\(NSHomeDirectory())/.codex")
+        let displayName = profile?.displayName
+        let sourceLabel: String = {
+            if let dn = displayName, !dn.isEmpty {
+                return (profile?.isDefault ?? true) ? "Codex · \(dn)" : "T3 · \(dn)"
+            }
+            return "Codex 本地直连"
+        }()
         
         return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -105,7 +241,7 @@ final class CodexService: @unchecked Sendable {
                 proc.executableURL = URL(fileURLWithPath: exe)
                 proc.arguments = ["app-server", "--stdio"]
                 
-                // 关键：补全 PATH，确保不论是调用 wrapper 还是原生二进制都能正常找到依赖
+                // 关键：补全 PATH，并隔离 CODEX_HOME 以精准查询对应 T3 实例账号
                 var env = ProcessInfo.processInfo.environment
                 let customPaths = [
                     "/usr/local/bin",
@@ -120,6 +256,12 @@ final class CodexService: @unchecked Sendable {
                 ]
                 let existingPath = env["PATH"] ?? ""
                 env["PATH"] = (customPaths + [existingPath]).filter { !$0.isEmpty }.joined(separator: ":")
+                if let profile = profile {
+                    for (k, v) in profile.customEnv {
+                        env[k] = v
+                    }
+                    env["CODEX_HOME"] = codexHome
+                }
                 proc.environment = env
                 
                 let inPipe = Pipe()
@@ -238,9 +380,10 @@ final class CodexService: @unchecked Sendable {
                     planType = aObj["planType"] as? String ?? "free"
                 }
                 if email.isEmpty {
-                    let cached = self.readAuthJsonInfo()
+                    let cached = self.readAuthJsonInfo(codexHome: codexHome)
                     email = cached.email ?? ""
                 }
+                let accountId = (rl["accountId"] as? String) ?? self.readAuthJsonInfo(codexHome: codexHome).accountId
                 
                 let ordinaryAllowed = (rl["ordinaryUsageAllowed"] as? Bool) ?? true
                 var primaryUsed = 0
@@ -298,6 +441,7 @@ final class CodexService: @unchecked Sendable {
                 let result = CodexQuotaResult(
                     email: email,
                     planType: planType,
+                    accountId: accountId,
                     ordinaryUsageAllowed: ordinaryAllowed,
                     primaryRemainingPct: primaryRemaining,
                     primaryUsedPct: primaryUsed,
@@ -311,32 +455,44 @@ final class CodexService: @unchecked Sendable {
                     currentStreakDays: streakDays,
                     availableResetCredits: availableResetCredits,
                     isConnected: true,
-                    message: "Codex 本地直连"
+                    message: sourceLabel,
+                    codexHomePath: codexHome,
+                    t3DisplayName: displayName,
+                    sourceLabel: sourceLabel
                 )
                 continuation.resume(returning: result)
             }
         }
     }
     
-    /// 构建适合展示的模型组配额列表
+    /// 构建适合展示的模型组配额列表（自动识别 primary/secondary 窗口时长，Team 套餐 primary=5h、secondary=周）
     func buildModelGroups(from res: CodexQuotaResult, now: Date) -> [ModelGroupQuota] {
-        var weeklyDesc = ""
-        let weeklyTarget = res.primaryResetDate ?? now.addingTimeInterval(7 * 86400)
+        let pDur = res.primaryDurationMins ?? 10080
+        let sDur = res.secondaryDurationMins
+        // 当存在两个窗口且 primary 短于 secondary（例如 Team 账号：primary=300m 5h，secondary=10080m 周）时，映射为周在上、5h在下
+        let swapped = (sDur != nil && pDur < sDur!)
+        
+        let weeklyRemaining = swapped ? (res.secondaryRemainingPct ?? res.primaryRemainingPct) : res.primaryRemainingPct
+        let weeklyUsed = swapped ? (res.secondaryUsedPct ?? res.primaryUsedPct) : res.primaryUsedPct
+        let weeklyTarget = (swapped ? res.secondaryResetDate : res.primaryResetDate) ?? now.addingTimeInterval(7 * 86400)
+        let weeklyDurMins = swapped ? sDur : res.primaryDurationMins
+        let effectiveWeeklyRemaining = (!res.ordinaryUsageAllowed) ? min(weeklyRemaining, swapped ? weeklyRemaining : 0) : weeklyRemaining
+        
         let diff = max(0, weeklyTarget.timeIntervalSince(now))
         let days = Int(diff) / 86400
         let hours = (Int(diff) % 86400) / 3600
         let mins = (Int(diff) % 3600) / 60
-        
         let timeStr = days > 0 ? "\(days) 天 \(hours) 小时" : "\(hours) 小时 \(mins) 分钟"
         
-        if !res.ordinaryUsageAllowed || res.primaryRemainingPct <= 0 || res.primaryUsedPct >= 100 {
+        var weeklyDesc = ""
+        if effectiveWeeklyRemaining <= 0 || weeklyUsed >= 100 {
             if res.availableResetCredits > 0 {
                 weeklyDesc = "周期配额已用尽（剩余 0%），将在 \(timeStr) 后完全刷新。检测到 \(res.availableResetCredits) 次快速重置可用。"
             } else {
                 weeklyDesc = "周期配额已用尽（剩余 0%），将在 \(timeStr) 后完全刷新。"
             }
         } else {
-            weeklyDesc = "已使用 \(res.primaryUsedPct)% 周期配额，将在 \(timeStr) 后完全刷新。"
+            weeklyDesc = "已使用 \(weeklyUsed)% 周期配额，将在 \(timeStr) 后完全刷新。"
         }
         
         var fiveHourDesc = ""
@@ -344,18 +500,24 @@ final class CodexService: @unchecked Sendable {
         var fiveHourDisabled = true
         var fiveHourTarget = now
         
-        if let sRemaining = res.secondaryRemainingPct, let sUsed = res.secondaryUsedPct {
-            fiveHourPct = sRemaining
+        if let _ = res.secondaryRemainingPct, let _ = res.secondaryUsedPct {
+            let shortRemaining = swapped ? res.primaryRemainingPct : res.secondaryRemainingPct!
+            let shortUsed = swapped ? res.primaryUsedPct : res.secondaryUsedPct!
+            fiveHourPct = (!res.ordinaryUsageAllowed && swapped) ? 0 : shortRemaining
             fiveHourDisabled = false
-            fiveHourTarget = res.secondaryResetDate ?? now.addingTimeInterval(5 * 3600)
+            fiveHourTarget = (swapped ? res.primaryResetDate : res.secondaryResetDate) ?? now.addingTimeInterval(5 * 3600)
             let sDiff = max(0, fiveHourTarget.timeIntervalSince(now))
             let sHours = Int(sDiff) / 3600
             let sMins = (Int(sDiff) % 3600) / 60
-            fiveHourDesc = "已使用 \(sUsed)% 短期限额，将在 \(sHours) 小时 \(sMins) 分钟后完全刷新。"
+            if fiveHourPct <= 0 {
+                fiveHourDesc = "5 小时限额已用尽，将在 \(sHours) 小时 \(sMins) 分钟后完全刷新。"
+            } else {
+                fiveHourDesc = "已使用 \(shortUsed)% 5 小时额度，将在 \(sHours) 小时 \(sMins) 分钟后完全刷新。"
+            }
         } else {
             // Free / Pro Lite / 单周限额：展示 Token 统计与当前可用状态
             var parts: [String] = []
-            if !res.ordinaryUsageAllowed || res.primaryRemainingPct <= 0 {
+            if !res.ordinaryUsageAllowed || effectiveWeeklyRemaining <= 0 {
                 parts.append("当前调用已达限额暂停")
             } else {
                 parts.append("调用权限正常")
@@ -364,7 +526,7 @@ final class CodexService: @unchecked Sendable {
                 let formatted = NumberFormatter.localizedString(from: NSNumber(value: tokens), number: .decimal)
                 parts.append("累计消耗 \(formatted) Tokens")
             }
-            if !res.ordinaryUsageAllowed || res.primaryRemainingPct <= 0 {
+            if !res.ordinaryUsageAllowed || effectiveWeeklyRemaining <= 0 {
                 parts.append(res.availableResetCredits > 0 ? "支持在终端执行快速重置" : "正在等待周期刷新")
             } else if res.availableResetCredits > 0 {
                 parts.append("含 \(res.availableResetCredits) 次免费重置机会")
@@ -374,13 +536,13 @@ final class CodexService: @unchecked Sendable {
             fiveHourDesc = parts.joined(separator: " · ")
         }
         
-        let weeklyTitle = (res.primaryDurationMins == 10080) ? "剩余周额度" : "剩余周期限额"
+        let weeklyTitle = (weeklyDurMins == 10080) ? "剩余周额度" : "剩余周期限额"
         
         return [
             ModelGroupQuota(
                 id: "codex_quota",
                 name: "Codex 模型用量",
-                weeklyPct: res.primaryRemainingPct,
+                weeklyPct: effectiveWeeklyRemaining,
                 fiveHourPct: fiveHourPct,
                 weeklyDisabled: false,
                 fiveHourDisabled: fiveHourDisabled,
@@ -389,7 +551,7 @@ final class CodexService: @unchecked Sendable {
                 weeklyDescription: weeklyDesc,
                 fiveHourDescription: fiveHourDesc,
                 weeklyTitle: weeklyTitle,
-                fiveHourTitle: fiveHourDisabled ? "调用权限与用量" : "剩余短期限额",
+                fiveHourTitle: fiveHourDisabled ? "调用权限与用量" : "剩余 5 小时限额",
                 hasFiveHourQuota: true
             )
         ]
