@@ -61,8 +61,8 @@ final class LocalIDEService: @unchecked Sendable {
     
     private lazy var session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 3
-        config.timeoutIntervalForResource = 3
+        config.timeoutIntervalForRequest = 6
+        config.timeoutIntervalForResource = 6
         return URLSession(configuration: config, delegate: InsecureSessionDelegate(), delegateQueue: nil)
     }()
     
@@ -111,11 +111,11 @@ final class LocalIDEService: @unchecked Sendable {
         var emailToIndex: [String: Int] = [:]
         
         // 1. 桌面 IDE（优先使用缓存端点或 daemon JSON）
-        if let ideRes = await fetchDesktopIDEQuota() {
+        if let ideRes = await fetchDesktopIDEQuota(),
+           let email = ideRes.userEmail?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !email.isEmpty {
             collected.append(ideRes)
-            if let email = ideRes.userEmail?.lowercased(), !email.isEmpty {
-                emailToIndex[email] = 0
-            }
+            emailToIndex[email.lowercased()] = 0
         }
         
         // 2. 扫描已运行的 T3 antigravity acp 进程（直接查询，不重复启动）
@@ -264,7 +264,8 @@ final class LocalIDEService: @unchecked Sendable {
     private func fetchDesktopIDEQuota() async -> LiveQuotaResult? {
         // 1. 优先使用缓存的协议、端口和 CSRF Token（0ms 级直接网络请求）
         if let scheme = cachedScheme, let port = cachedPort, let token = cachedCsrfToken {
-            if var result = await queryEndpoint(scheme: scheme, port: port, csrfToken: token) {
+            if var result = await queryEndpoint(scheme: scheme, port: port, csrfToken: token),
+               !(result.userEmail ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 result.sourceLabel = "IDE 实时直连"
                 return result
             }
@@ -282,7 +283,8 @@ final class LocalIDEService: @unchecked Sendable {
         // 3. 按优先级轮询已发现的监听端点
         for server in servers {
             for endpoint in server.endpoints {
-                if var result = await queryEndpoint(scheme: endpoint.scheme, port: endpoint.port, csrfToken: server.csrfToken) {
+                if var result = await queryEndpoint(scheme: endpoint.scheme, port: endpoint.port, csrfToken: server.csrfToken),
+                   !(result.userEmail ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     self.cachedScheme = endpoint.scheme
                     self.cachedPort = endpoint.port
                     self.cachedCsrfToken = server.csrfToken
@@ -368,7 +370,10 @@ final class LocalIDEService: @unchecked Sendable {
                 groups.append(LiveQuotaGroup(displayName: displayName, description: gDesc, buckets: buckets))
             }
             
-            let (uEmail, uTier) = await fetchUserInfo(scheme: scheme, port: port, csrfToken: csrfToken, useProbeSession: useProbeSession)
+            var (uEmail, uTier) = await fetchUserInfo(scheme: scheme, port: port, csrfToken: csrfToken, useProbeSession: useProbeSession)
+            if (uEmail ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !useProbeSession {
+                (uEmail, uTier) = await fetchUserInfo(scheme: scheme, port: port, csrfToken: csrfToken, useProbeSession: true)
+            }
             return LiveQuotaResult(groups: groups, port: port, csrfToken: csrfToken, userEmail: uEmail, userTier: uTier)
         } catch {
             return nil

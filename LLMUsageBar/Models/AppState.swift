@@ -228,11 +228,12 @@ final class AppState: ObservableObject {
             
             for live in liveResults {
                 let uEmail = (live.userEmail ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                // 严禁匿名结果生成空邮箱 Google AI 幽灵卡片
+                guard !uEmail.isEmpty else { continue }
                 
                 // 优先按邮箱精准匹配；若无匹配则认领尚未绑定邮箱的本地免 Key Google 占位账号；仍无则自动新增卡片
                 let accIdx: Int
-                if !uEmail.isEmpty,
-                   let matchIdx = accounts.firstIndex(where: { $0.provider == .google && $0.apiKey.isEmpty && $0.email.lowercased() == uEmail.lowercased() }) {
+                if let matchIdx = accounts.firstIndex(where: { $0.provider == .google && $0.apiKey.isEmpty && $0.email.lowercased() == uEmail.lowercased() }) {
                     accIdx = matchIdx
                 } else if let emptyPlaceholderIdx = accounts.firstIndex(where: { $0.provider == .google && $0.apiKey.isEmpty && $0.email.isEmpty && !syncedGoogleAccountIds.contains($0.id) }) {
                     accIdx = emptyPlaceholderIdx
@@ -271,7 +272,7 @@ final class AppState: ObservableObject {
                 accounts[accIdx].modelGroups = buildModelGroups(from: live, now: now)
             }
             
-            // 清理因历史匿名响应误绑或默认占位留下的失效重复离线卡片
+            // 清理因历史匿名响应误绑、空邮箱或默认占位留下的失效重复幽灵卡片
             let syncedHints = Set(
                 accounts
                     .filter { syncedGoogleAccountIds.contains($0.id) }
@@ -284,7 +285,11 @@ final class AppState: ObservableObject {
                       !syncedGoogleAccountIds.isEmpty else {
                     return false
                 }
-                if acc.email.lowercased() == "javier.wu.edu@gmail.com" {
+                let trimmedEmail = acc.email.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmedEmail.isEmpty {
+                    return true
+                }
+                if trimmedEmail.lowercased() == "javier.wu.edu@gmail.com" {
                     return true
                 }
                 if let hint = acc.sourceHint, !hint.isEmpty, syncedHints.contains(hint) {
