@@ -129,7 +129,7 @@ final class LocalIDEService: @unchecked Sendable {
             let normPath = server.profilePath.map { canonicalPath($0) }
             let t3Name = normPath.flatMap { profileDisplayByPath[$0] }
             for endpoint in server.endpoints {
-                if var res = await queryEndpoint(scheme: endpoint.scheme, port: endpoint.port, csrfToken: "") {
+                if var res = await queryEndpoint(scheme: endpoint.scheme, port: endpoint.port, csrfToken: endpoint.csrfToken) {
                     res.t3ProfilePath = normPath
                     res.t3DisplayName = t3Name
                     res.sourceLabel = t3Name.map { "T3 · \($0)" } ?? "T3 ACP 直连"
@@ -526,6 +526,7 @@ final class LocalIDEService: @unchecked Sendable {
     private struct ServerEndpoint {
         let scheme: String
         let port: Int
+        var csrfToken: String = ""
     }
     
     private struct DiscoveredServer {
@@ -542,52 +543,66 @@ final class LocalIDEService: @unchecked Sendable {
         return errno == EPERM
     }
     
+    /// 读取指定 daemon 目录下的发现 JSON（支持 Antigravity IDE 2.35+ 与 ACP 1.6.1+ 的 httpPort/httpsPort + csrfToken）
+    private func discoverDaemons(in daemonDir: URL, requireAlivePid: Bool = true, minMtime: Date? = nil) -> [DiscoveredServer] {
+        var results: [DiscoveredServer] = []
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: daemonDir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return results
+        }
+        
+        let jsonFiles = files
+            .filter { $0.pathExtension.lowercased() == "json" }
+            .sorted { a, b in
+                let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                return da > db
+            }
+        
+        for file in jsonFiles {
+            if let minMtime = minMtime {
+                let mtime = (try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                if mtime < minMtime { continue }
+            }
+            guard let data = try? Data(contentsOf: file),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                continue
+            }
+            let pid = (obj["pid"] as? NSNumber)?.intValue ?? 0
+            if requireAlivePid && !isProcessAlive(pid) {
+                continue
+            }
+            let token = obj["csrfToken"] as? String ?? ""
+            var endpoints: [ServerEndpoint] = []
+            if let httpsPort = (obj["httpsPort"] as? NSNumber)?.intValue, httpsPort > 0 {
+                endpoints.append(ServerEndpoint(scheme: "https", port: httpsPort, csrfToken: token))
+            }
+            if let httpPort = (obj["httpPort"] as? NSNumber)?.intValue, httpPort > 0 {
+                endpoints.append(ServerEndpoint(scheme: "http", port: httpPort, csrfToken: token))
+            }
+            if endpoints.isEmpty && pid > 0 {
+                let ports = findPorts(for: pid)
+                for port in ports {
+                    endpoints.append(ServerEndpoint(scheme: "http", port: port, csrfToken: token))
+                    endpoints.append(ServerEndpoint(scheme: "https", port: port, csrfToken: token))
+                }
+            }
+            if !endpoints.isEmpty {
+                results.append(DiscoveredServer(pid: pid, csrfToken: token, endpoints: endpoints))
+            }
+        }
+        return results
+    }
+    
     /// 综合发现本地 Antigravity 语言服务：
     /// 1) 优先读取 ~/.gemini/antigravity/daemon/*.json（Antigravity 2.35+ 官方发现文件）
     /// 2) 兼容回退到进程命令行 --csrf_token 扫描（Antigravity 2.32 及旧版）
     private func discoverLanguageServers() -> [DiscoveredServer] {
-        var results: [DiscoveredServer] = []
-        
-        // 1. 读取 ~/.gemini/antigravity/daemon/*.json
         let daemonDir = URL(fileURLWithPath: "\(NSHomeDirectory())/.gemini/antigravity/daemon", isDirectory: true)
-        if let files = try? FileManager.default.contentsOfDirectory(
-            at: daemonDir,
-            includingPropertiesForKeys: [.contentModificationDateKey],
-            options: [.skipsHiddenFiles]
-        ) {
-            let jsonFiles = files
-                .filter { $0.pathExtension.lowercased() == "json" }
-                .sorted { a, b in
-                    let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                    let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                    return da > db
-                }
-            
-            for file in jsonFiles {
-                guard let data = try? Data(contentsOf: file),
-                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let token = obj["csrfToken"] as? String, !token.isEmpty else {
-                    continue
-                }
-                let pid = (obj["pid"] as? NSNumber)?.intValue ?? 0
-                guard isProcessAlive(pid) else { continue }
-                
-                var endpoints: [ServerEndpoint] = []
-                if let httpsPort = (obj["httpsPort"] as? NSNumber)?.intValue, httpsPort > 0 {
-                    endpoints.append(ServerEndpoint(scheme: "https", port: httpsPort))
-                }
-                if let httpPort = (obj["httpPort"] as? NSNumber)?.intValue, httpPort > 0 {
-                    endpoints.append(ServerEndpoint(scheme: "http", port: httpPort))
-                }
-                if endpoints.isEmpty {
-                    let ports = findPorts(for: pid)
-                    endpoints = ports.map { ServerEndpoint(scheme: "https", port: $0) }
-                }
-                if !endpoints.isEmpty {
-                    results.append(DiscoveredServer(pid: pid, csrfToken: token, endpoints: endpoints))
-                }
-            }
-        }
+        var results = discoverDaemons(in: daemonDir).filter { !$0.csrfToken.isEmpty }
         
         // 2. 回退：扫描旧版进程参数中的 --csrf_token
         if results.isEmpty, let legacy = discoverFromProcessArgs() {
@@ -694,13 +709,40 @@ final class LocalIDEService: @unchecked Sendable {
         return digest.map { String(format: "%02x", $0) }.joined()
     }
     
+    private func hasACPAuthArtifacts(atProfilePath profilePath: String) -> Bool {
+        let fm = FileManager.default
+        let authStatePath = "\(profilePath)/antigravity-acp/cache/acp-auth-state.json"
+        let tokenPath = "\(profilePath)/antigravity-acp/antigravity-oauth-token"
+        let unifiedTokenPath = "\(profilePath)/antigravity-acp/antigravity-oauth-token-unified"
+        return fm.fileExists(atPath: authStatePath)
+            || fm.fileExists(atPath: tokenPath)
+            || fm.fileExists(atPath: unifiedTokenPath)
+    }
+    
+    private func hasACPOAuthTokenFile(atProfilePath profilePath: String) -> Bool {
+        let fm = FileManager.default
+        return fm.fileExists(atPath: "\(profilePath)/antigravity-acp/antigravity-oauth-token")
+            || fm.fileExists(atPath: "\(profilePath)/antigravity-acp/antigravity-oauth-token-unified")
+    }
+    
     private func loadCachedEmail(forProfilePath path: String) -> String? {
-        // 1. 若磁盘存在 antigravity-oauth-token，直接读取其真实 id_token_email
-        let tokenFile = URL(fileURLWithPath: path).appendingPathComponent("antigravity-acp/antigravity-oauth-token")
-        if let data = try? Data(contentsOf: tokenFile),
-           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let email = json["id_token_email"] as? String, !email.isEmpty {
-            return email
+        // 1. 若磁盘存在 antigravity-oauth-token(-unified)，优先读取其中最新的 id_token_email
+        let tokenURLs = [
+            URL(fileURLWithPath: path).appendingPathComponent("antigravity-acp/antigravity-oauth-token-unified"),
+            URL(fileURLWithPath: path).appendingPathComponent("antigravity-acp/antigravity-oauth-token")
+        ]
+        let sortedTokens = tokenURLs.compactMap { url -> (URL, Date)? in
+            guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+            let d = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return (url, d)
+        }.sorted { $0.1 > $1.1 }
+        
+        for (tokenFile, _) in sortedTokens {
+            if let data = try? Data(contentsOf: tokenFile),
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let email = json["id_token_email"] as? String, !email.isEmpty {
+                return email
+            }
         }
         // 2. 否则从 UserDefaults 缓存读取，并结合 acp-auth-state.json 验证是否失效
         guard let map = UserDefaults.standard.dictionary(forKey: profileEmailCacheKey) as? [String: [String: Any]],
@@ -748,15 +790,18 @@ final class LocalIDEService: @unchecked Sendable {
             }
             for instanceId in sortedKeys {
                 guard let cfg = instances[instanceId],
-                      (cfg["driver"] as? String) == "antigravity",
-                      (cfg["enabled"] as? Bool ?? true) else {
+                      (cfg["driver"] as? String) == "antigravity" else {
                     continue
                 }
                 let hash = sha256Hex(instanceId)
                 let profilePath = "\(providersRoot)/\(hash)"
-                let authStatePath = "\(profilePath)/antigravity-acp/cache/acp-auth-state.json"
-                let tokenPath = "\(profilePath)/antigravity-acp/antigravity-oauth-token"
-                guard FileManager.default.fileExists(atPath: authStatePath) || FileManager.default.fileExists(atPath: tokenPath) else {
+                let norm = canonicalPath(profilePath)
+                seenPaths.insert(norm)
+                
+                guard (cfg["enabled"] as? Bool ?? true) else {
+                    continue
+                }
+                guard hasACPAuthArtifacts(atProfilePath: norm) else {
                     continue
                 }
                 let displayName = (cfg["displayName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -769,8 +814,6 @@ final class LocalIDEService: @unchecked Sendable {
                         }
                     }
                 }
-                let norm = canonicalPath(profilePath)
-                seenPaths.insert(norm)
                 profiles.append(T3AntigravityProfile(
                     instanceId: instanceId,
                     displayName: effectiveName,
@@ -786,9 +829,7 @@ final class LocalIDEService: @unchecked Sendable {
             for dir in dirs.sorted() {
                 let full = canonicalPath("\(providersRoot)/\(dir)")
                 if seenPaths.contains(full) { continue }
-                let authStatePath = "\(full)/antigravity-acp/cache/acp-auth-state.json"
-                let tokenPath = "\(full)/antigravity-acp/antigravity-oauth-token"
-                guard FileManager.default.fileExists(atPath: authStatePath) || FileManager.default.fileExists(atPath: tokenPath) else {
+                guard hasACPAuthArtifacts(atProfilePath: full) else {
                     continue
                 }
                 profiles.append(T3AntigravityProfile(
@@ -837,12 +878,35 @@ final class LocalIDEService: @unchecked Sendable {
                     }
                 }
                 
-                let ports = findPorts(for: pid)
-                if !ports.isEmpty {
+                let normProfile = geminiDir.map { canonicalPath($0) }
+                var endpoints: [ServerEndpoint] = []
+                
+                // 优先读取 Antigravity ACP 1.6.1+ 写入的 daemon/*.json（含 httpPort/httpsPort 与 csrfToken）
+                if let p = normProfile {
+                    let daemonDir = URL(fileURLWithPath: "\(p)/antigravity-acp/daemon", isDirectory: true)
+                    let daemons = discoverDaemons(in: daemonDir)
+                    if let exact = daemons.first(where: { $0.pid == pid }) {
+                        endpoints.append(contentsOf: exact.endpoints)
+                    } else {
+                        for d in daemons {
+                            endpoints.append(contentsOf: d.endpoints)
+                        }
+                    }
+                }
+                
+                if endpoints.isEmpty {
+                    let ports = findPorts(for: pid)
+                    for port in ports {
+                        endpoints.append(ServerEndpoint(scheme: "https", port: port, csrfToken: ""))
+                        endpoints.append(ServerEndpoint(scheme: "http", port: port, csrfToken: ""))
+                    }
+                }
+                
+                if !endpoints.isEmpty {
                     servers.append(RunningACPServer(
                         pid: pid,
-                        profilePath: geminiDir.map { canonicalPath($0) },
-                        endpoints: ports.map { ServerEndpoint(scheme: "https", port: $0) }
+                        profilePath: normProfile,
+                        endpoints: endpoints
                     ))
                 }
             }
@@ -878,11 +942,11 @@ final class LocalIDEService: @unchecked Sendable {
     private func probeT3ACPQuota(executablePath: String, profile: T3AntigravityProfile) async -> LiveQuotaResult? {
         let profilePath = profile.profilePath
         let displayName = profile.displayName
-        // 若配置强制文件存储令牌但磁盘无 oauth token 文件，说明当前在 T3 中尚未登录，无需启动子进程
-        let tokenFile = "\(profilePath)/antigravity-acp/antigravity-oauth-token"
-        if profile.customEnv["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == "1" && !FileManager.default.fileExists(atPath: tokenFile) {
+        // 若配置强制文件存储令牌但磁盘无任何 oauth token 文件，说明当前在 T3 中尚未登录，无需启动子进程
+        if profile.customEnv["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == "1" && !hasACPOAuthTokenFile(atProfilePath: profilePath) {
             return nil
         }
+        let spawnStartedAt = Date()
         
         let spawnInfo: (pid: Int32, proc: Process, inPipe: Pipe, outPipe: Pipe)? = await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -989,10 +1053,32 @@ final class LocalIDEService: @unchecked Sendable {
             }
         }
         
-        for attempt in 0..<4 {
-            let ports = findPorts(for: Int(sessionInfo.pid))
-            for port in ports {
-                if var res = await queryEndpoint(scheme: "https", port: port, csrfToken: "", useProbeSession: true) {
+        let daemonDir = URL(fileURLWithPath: "\(profilePath)/antigravity-acp/daemon", isDirectory: true)
+        for attempt in 0..<8 {
+            var candidateEndpoints: [ServerEndpoint] = []
+            // 1. 优先读取本次探测进程刚刚写入的 daemon JSON（含最新 httpPort + csrfToken）
+            let daemons = discoverDaemons(
+                in: daemonDir,
+                requireAlivePid: true,
+                minMtime: spawnStartedAt.addingTimeInterval(-1.5)
+            )
+            if let exact = daemons.first(where: { $0.pid == Int(sessionInfo.pid) }) {
+                candidateEndpoints.append(contentsOf: exact.endpoints)
+            }
+            for d in daemons where d.pid != Int(sessionInfo.pid) {
+                candidateEndpoints.append(contentsOf: d.endpoints)
+            }
+            // 2. 兼容旧版未写 daemon JSON 的 ACP 进程：回退扫描 lsof 监听端口
+            if candidateEndpoints.isEmpty {
+                let ports = findPorts(for: Int(sessionInfo.pid))
+                for port in ports {
+                    candidateEndpoints.append(ServerEndpoint(scheme: "http", port: port, csrfToken: ""))
+                    candidateEndpoints.append(ServerEndpoint(scheme: "https", port: port, csrfToken: ""))
+                }
+            }
+            
+            for ep in candidateEndpoints {
+                if var res = await queryEndpoint(scheme: ep.scheme, port: ep.port, csrfToken: ep.csrfToken, useProbeSession: true) {
                     if let email = res.userEmail, !email.isEmpty {
                         res.t3ProfilePath = canonicalPath(profilePath)
                         res.t3DisplayName = displayName
@@ -1001,7 +1087,7 @@ final class LocalIDEService: @unchecked Sendable {
                     }
                 }
             }
-            if attempt < 3 {
+            if attempt < 7 {
                 try? await Task.sleep(nanoseconds: 250_000_000)
             }
         }
