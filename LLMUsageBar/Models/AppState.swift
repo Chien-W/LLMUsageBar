@@ -312,59 +312,11 @@ final class AppState: ObservableObject {
             }
         }
         
-        // 2. 并发拉取本机及 T3 Code 中所有 Codex 账号（~/.codex + settings.json 中纳管的 Codex Team 等）
-        let codexResults = await CodexService.shared.fetchAllQuotas()
-        var syncedCodexAccountIds = Set<UUID>()
-        if !codexResults.isEmpty {
-            for codexRes in codexResults {
-                let cEmail = codexRes.email.trimmingCharacters(in: .whitespacesAndNewlines)
-                let accIdx: Int
-                if !cEmail.isEmpty,
-                   let matchIdx = accounts.firstIndex(where: { $0.provider == .codex && $0.apiKey.isEmpty && $0.email.lowercased() == cEmail.lowercased() }) {
-                    accIdx = matchIdx
-                } else if let hintIdx = accounts.firstIndex(where: { $0.provider == .codex && $0.apiKey.isEmpty && $0.sourceHint == codexRes.sourceLabel && !syncedCodexAccountIds.contains($0.id) }) {
-                    accIdx = hintIdx
-                } else if let emptyIdx = accounts.firstIndex(where: { $0.provider == .codex && $0.apiKey.isEmpty && $0.email.isEmpty && !syncedCodexAccountIds.contains($0.id) }) {
-                    accIdx = emptyIdx
-                } else {
-                    let newAcc = Account(
-                        name: buildCodexDisplayName(planType: codexRes.planType, t3DisplayName: codexRes.t3DisplayName),
-                        email: cEmail,
-                        provider: .codex,
-                        apiKey: "",
-                        isEnabled: true,
-                        createdAt: now,
-                        modelGroups: [],
-                        sourceHint: codexRes.sourceLabel
-                    )
-                    if let lastCodexIdx = accounts.lastIndex(where: { $0.provider == .codex }) {
-                        accounts.insert(newAcc, at: lastCodexIdx + 1)
-                        accIdx = lastCodexIdx + 1
-                    } else {
-                        accounts.append(newAcc)
-                        accIdx = accounts.count - 1
-                    }
-                }
-                
-                syncedCodexAccountIds.insert(accounts[accIdx].id)
-                if !cEmail.isEmpty {
-                    accounts[accIdx].email = cEmail
-                }
-                accounts[accIdx].sourceHint = codexRes.sourceLabel
-                let autoName = buildCodexDisplayName(planType: codexRes.planType, t3DisplayName: codexRes.t3DisplayName)
-                if !autoName.isEmpty && isAutoManagedCodexName(accounts[accIdx].name) {
-                    accounts[accIdx].name = autoName
-                }
-                accounts[accIdx].modelGroups = CodexService.shared.buildModelGroups(from: codexRes, now: now)
-                accountConnectionOverride[accounts[accIdx].id] = (true, codexRes.sourceLabel)
-            }
-            ConfigManager.shared.accounts = accounts
-        }
-        for acc in accounts where acc.provider == .codex && acc.apiKey.isEmpty && !syncedCodexAccountIds.contains(acc.id) {
-            accountConnectionOverride[acc.id] = (false, "Codex 未连接")
+        // 2. 自动清理已不再使用的 Codex Team 残余卡片，并对配置了 API Key 或本地 Codex 账号拉取最新状态
+        accounts.removeAll { acc in
+            acc.provider == .codex && acc.apiKey.isEmpty && (acc.sourceHint == "T3 · Codex Team" || acc.name == "Codex Team")
         }
         
-        // 3. 对于配置了 API Key 的其他独立账号（如智谱 AI 或手动 Gemini / OpenAI Key），拉取其真实状态
         for acc in accounts {
             if acc.provider == .zhipu && !acc.apiKey.isEmpty {
                 let res = await ZhipuService.shared.fetchQuotaDetail(apiKey: acc.apiKey)
@@ -423,11 +375,38 @@ final class AppState: ObservableObject {
                         ConfigManager.shared.accounts = accounts
                     }
                 }
-            } else if acc.provider == .codex && !acc.apiKey.isEmpty {
-                let check = await CodexService.shared.checkOpenAIKey(apiKey: acc.apiKey)
-                accountConnectionOverride[acc.id] = (check.isConnected, check.isConnected ? "API Key 在线" : "连接失败")
-                if let idx = accounts.firstIndex(where: { $0.id == acc.id }), !accounts[idx].modelGroups.isEmpty {
-                    accounts[idx].modelGroups[0].weeklyDescription = check.message
+            } else if acc.provider == .codex {
+                if acc.apiKey.isEmpty {
+                    // 本地 Codex CLI 直连
+                    if let codexRes = await CodexService.shared.fetchQuota() {
+                        accountConnectionOverride[acc.id] = (true, "Codex 本地直连")
+                        if let idx = accounts.firstIndex(where: { $0.id == acc.id }) {
+                            if !codexRes.email.isEmpty {
+                                accounts[idx].email = codexRes.email
+                            }
+                            accounts[idx].sourceHint = "Codex 本地直连"
+                            let rawPlan = codexRes.planType.lowercased()
+                            let displayPlan: String
+                            if rawPlan == "prolite" {
+                                displayPlan = "Pro Lite"
+                            } else if !rawPlan.isEmpty {
+                                displayPlan = rawPlan.capitalized
+                            } else {
+                                displayPlan = "Free"
+                            }
+                            accounts[idx].name = "OpenAI Codex (\(displayPlan))"
+                            accounts[idx].modelGroups = CodexService.shared.buildModelGroups(from: codexRes, now: now)
+                            ConfigManager.shared.accounts = accounts
+                        }
+                    } else {
+                        accountConnectionOverride[acc.id] = (false, "Codex 未连接")
+                    }
+                } else {
+                    let check = await CodexService.shared.checkOpenAIKey(apiKey: acc.apiKey)
+                    accountConnectionOverride[acc.id] = (check.isConnected, check.isConnected ? "API Key 在线" : "连接失败")
+                    if let idx = accounts.firstIndex(where: { $0.id == acc.id }), !accounts[idx].modelGroups.isEmpty {
+                        accounts[idx].modelGroups[0].weeklyDescription = check.message
+                    }
                 }
             } else if acc.provider == .google && !acc.apiKey.isEmpty {
                 let res = await GeminiService.shared.checkConnection(apiKey: acc.apiKey)
@@ -509,7 +488,7 @@ final class AppState: ObservableObject {
                 msg = acc.sourceHint ?? (isIdeConnected ? "IDE 实时直连" : "等待 IDE 启动")
             } else if isLocalCodex {
                 isConn = true
-                msg = acc.sourceHint ?? "Codex 本地直连"
+                msg = "Codex 本地直连"
             } else if acc.provider == .google && !acc.apiKey.isEmpty {
                 let firstGrpDesc = acc.modelGroups.first?.weeklyDescription ?? ""
                 let isOk = !firstGrpDesc.contains("连接异常") && !firstGrpDesc.contains("失败")
@@ -528,32 +507,6 @@ final class AppState: ObservableObject {
                 lastUpdated: now
             )
         }
-    }
-    
-    private func buildCodexDisplayName(planType: String, t3DisplayName: String?) -> String {
-        let rawPlan = planType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let displayPlan: String
-        if rawPlan == "prolite" {
-            displayPlan = "Pro Lite"
-        } else if !rawPlan.isEmpty {
-            displayPlan = rawPlan.capitalized
-        } else {
-            displayPlan = "Free"
-        }
-        let cleanT3 = (t3DisplayName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if !cleanT3.isEmpty {
-            if cleanT3.lowercased().contains(displayPlan.lowercased()) {
-                return cleanT3
-            }
-            return "\(cleanT3) · \(displayPlan)"
-        }
-        return "OpenAI Codex (\(displayPlan))"
-    }
-    
-    private func isAutoManagedCodexName(_ name: String) -> Bool {
-        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty { return true }
-        return trimmed.lowercased().contains("codex")
     }
     
     private func buildGoogleDisplayName(tier: String?, t3DisplayName: String?) -> String {
